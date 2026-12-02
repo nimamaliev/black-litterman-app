@@ -58,13 +58,14 @@ def download_and_flatten(tickers, start_date):
     DatetimeIndex. Shared by the cache writer below and engine.download_prices()
     so the download + flattening logic lives in exactly one place.
     """
-    # Disable yfinance cache to prevent 'database is locked' on Render
+    # Put yfinance's SQLite cache in a writable location on Render.
     try:
         yf.set_tz_cache_location("/tmp/yf_cache")
     except Exception as e:
         logger.warning("Could not set yfinance cache location: %s", e)
 
-    data = yf.download(tickers, start=start_date, auto_adjust=False, progress=False)
+    # Serial downloads avoid concurrent access to yfinance's SQLite cache.
+    data = yf.download(tickers, start=start_date, auto_adjust=False, progress=False, threads=False)
 
     if isinstance(data.columns, pd.MultiIndex):
         if 'Adj Close' in data.columns.get_level_values(0):
