@@ -25,8 +25,8 @@ export default function Info() {
           A <span className="text-blue-500">Crash-Protection</span> Allocation Model
         </h1>
         <p className="text-lg text-slate-400">
-          A Black-Litterman sector portfolio with a volatility-targeting overlay. Its job: hold a
-          sensibly tilted version of the market in calm times, and pull risk off the table when volatility spikes.
+          A 9-ETF multi-asset Core + Tactical allocation model (bl-4.0) with Black-Litterman discretionary views.
+          Its job: compound steadily in calm markets and rotate into T-bills, gold, or commodities during crashes and rate shocks.
         </p>
       </header>
 
@@ -46,34 +46,32 @@ export default function Info() {
             <li className="flex gap-3">
               <Shield className="text-green-400 shrink-0 mt-1" size={20} />
               <div>
-                <strong className="text-white block">The Prior (Market Equilibrium)</strong>
+                <strong className="text-white block">50% Core Sleeve (Volatility-Managed SPY)</strong>
                 <span className="text-slate-500 text-sm">
-                  The &quot;if we knew nothing&quot; portfolio is the market itself. We infer the S&amp;P 500&apos;s sector weights
-                  from SPY&apos;s returns, then reverse-optimise them into the <strong>implied returns</strong> the market must be
-                  expecting for those weights to be optimal. With no views, the model simply holds the market.
+                  Scales US equity exposure to hold trailing 21-day volatility near a 10% annual target (capped at 1.0x, no leverage, 5-pt band),
+                  parking excess risk in US T-bills (^IRX) when equity volatility spikes.
                 </span>
               </div>
             </li>
             <li className="flex gap-3">
               <Target className="text-purple-400 shrink-0 mt-1" size={20} />
               <div>
-                <strong className="text-white block">The Views (Tilt)</strong>
+                <strong className="text-white block">50% Tactical Sleeve (Dual-Momentum Multi-Asset)</strong>
                 <span className="text-slate-500 text-sm">
-                  Two relative views are blended in with <strong>Black-Litterman</strong>: low-volatility sectors beat
-                  high-volatility ones, and sectors with strong 12-month momentum (but a weak last month) beat the laggards.
-                  Each view&apos;s confidence sets how far the posterior moves from equilibrium, and no sector can drift more
-                  than 10 points from its market weight. The views are rule-based; an optional machine-learning confidence
-                  model exists but is off, because it had too little independent data to estimate and changed nothing.
+                  Every month-end, ranks 9 liquid ETFs (SPY, EFA, EEM, VNQ, IEF, TLT, TIP, GLD, DBC) by blended 3m/6m/12m
+                  Sharpe momentum with 1-rank hysteresis, weights the Top-4 by inverse volatility, and shifts any asset with
+                  negative excess return over T-bills into cash.
                 </span>
               </div>
             </li>
             <li className="flex gap-3">
               <TrendingDown className="text-red-400 shrink-0 mt-1" size={20} />
               <div>
-                <strong className="text-white block">The De-risk (Protect)</strong>
+                <strong className="text-white block">Discretionary Black-Litterman Views</strong>
                 <span className="text-slate-500 text-sm">
-                  A <strong>volatility-targeting overlay</strong> scales total equity exposure to hold risk near a 10% annual target.
-                  When markets turn turbulent it moves money into cash &mdash; this is what caps the drawdowns.
+                  With no user views, the engine holds the exact netted Core + Tactical portfolio. Adding custom absolute or
+                  relative views reverse-optimises equilibrium returns from the risky anchor and applies a bounded fixed-Sigma
+                  Black-Litterman tilt while preserving the T-bill cash buffer.
                 </span>
               </div>
             </li>

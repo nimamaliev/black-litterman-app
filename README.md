@@ -1,196 +1,127 @@
-# Black-Litterman Sector Allocation Engine
+# Black-Litterman Multi-Asset Allocation Engine (`bl-4.0`)
 
 ![Python](https://img.shields.io/badge/Python-3.11%2B-blue)
 ![React](https://img.shields.io/badge/React-18-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.109-green)
 ![Status](https://img.shields.io/badge/Status-Live-success)
 
-A sector-allocation model for the 11 SPDR sector ETFs, built on a textbook
-**Black-Litterman** setup: it starts from the market's own portfolio, blends in
-two explicit, rule-based relative views, and wraps the result in a
-volatility-targeting overlay that moves to cash when markets get turbulent.
-
-**What it is, and isn't.** It is a carefully built BL pipeline with a
-defensive overlay. The overlay reliably cuts volatility and drawdowns. Whether
-the sector views add excess return on top is **not statistically detectable**
-in the data available; see [Results](#results-backtest-net-of-costs).
+A **9-ETF multi-asset Core + Tactical** portfolio optimization engine (`bl-4.0`)
+with **Black-Litterman** discretionary user views, built to protect capital across
+both equity crashes (2008, 2020) and rising-rate / inflation shocks (2022) while
+staying genuinely usable for real-world portfolio allocation.
 
 **Live demo:** [https://black-litterman-app.vercel.app](https://black-litterman-app.vercel.app).
-The backend runs on a free instance that sleeps when idle. Opening the site
-wakes it, so the first data can take a minute or two to appear, while it
-starts and pre-computes. After that, requests take seconds.
+The backend runs on a free instance that sleeps when idle; opening the site wakes it
+(cold start takes ~60s, then requests are fast).
 
-## How the model works
+> **Full Research History:** Every hypothesis tested—including why flat ERC (`bl-3.0`)
+> and Hierarchical Risk Parity (HRP) failed in 2022–2026 and were rejected—is
+> documented in [`docs/research/RESEARCH_LOG.md`](docs/research/RESEARCH_LOG.md).
 
-At every quarterly rebalance, using only data available on that date:
+---
 
-1. **Prior: market equilibrium.** The market portfolio is SPY. Its sector
-   weights are inferred by returns-based style analysis: the non-negative
-   weights, summing to 1, that best replicate SPY's last year of daily returns.
-   (The budget is imposed as a heavily weighted penalty row in NNLS. It matches
-   an exact constrained solve to about 1e-9.) Reverse optimisation turns them
-   into implied excess returns `pi = delta * Sigma * w_mkt`, where `Sigma` is a
-   Ledoit-Wolf covariance over two years and
-   `delta = 5% equity premium / market variance`. With no views, the model
-   holds `w_mkt` exactly.
-2. **Views.** Two relative views, each a long-top-3 / short-bottom-3 sector
-   portfolio `P`:
-   - **Low volatility:** low-vol sectors outperform high-vol sectors.
-   - **Momentum + reversal:** strong 12-1 month momentum and a weak last month
-     outperform the opposite.
+## How the model works (`bl-4.0`)
 
-   Each view's expected spread is `Q = P.pi + 0.25 * sqrt(P Sigma P')`. That is,
-   the view expects the spread to beat its equilibrium value by a quarter of the
-   spread's own volatility. Users can add absolute views ("XLK +3% over
-   equilibrium") or relative views ("XLE beats XLK by 5%").
-3. **Confidence.** `Omega = ((1 - c) / c) * tau * P Sigma P'`, with `c = 0.5`
-   (the He-Litterman default).
-   - **`tau` doesn't affect the portfolio.** Because `Omega` is proportional to
-     `tau`, `tau` cancels out of the posterior mean exactly. It has no effect on
-     the weights and only scales the posterior covariance used for the reported
-     volatility. A unit test pins this. The confidence `c` is the only knob that
-     moves the portfolio.
-   - **Optional ML confidence model, off by default.** A logistic regression can
-     scale `c` by predicting whether each view will pay off next quarter. It is
-     trained walk-forward on six regime features. With 63-day labels sampled
-     every 21 days, the labels overlap, and the training set holds roughly a
-     dozen independent observations when the model first switches on. That is
-     too few to estimate six coefficients, and it changed nothing measurable on
-     2007-2021. It stays in the code as an experiment (`ML_ENABLED`).
-4. **Posterior and optimisation.** The standard BL posterior mean feeds a
-   long-only mean-variance utility maximisation with risk aversion `delta`.
-   Constraints: at most 40% per sector, and at most ±10 points from each
-   sector's market weight.
-5. **Defensive overlay.** Daily exposure is scaled so trailing 21-day realised
-   volatility stays near 10% a year, and the rest earns the T-bill rate (^IRX).
-   There is no leverage and no shorting. Exposure changes only when the target
-   moves more than 5 points, and every change pays trading costs.
+### 1. Universe (9 Liquid ETFs + T-Bills, Zero Splicing)
+All 9 risky ETFs have continuous live history since February 2006 (no back-filling):
+- **Equities:** `SPY` (US), `EFA` (Int'l Developed), `EEM` (Emerging Markets), `VNQ` (US REITs)
+- **Rates & Inflation:** `IEF` (7–10y US Treasuries), `TLT` (20+y US Treasuries), `TIP` (US TIPS)
+- **Real Assets:** `GLD` (Gold), `DBC` (Broad Commodities)
+- **Cash sleeve:** US 13-week T-bills (`^IRX`, lagged 1 trading day)
 
-## Results (backtest, net of costs)
+### 2. Core + Tactical Anchor (Default Empty-View Portfolio)
+- **50% Core Sleeve (Volatility-Managed SPY):** Scales US equity exposure so trailing
+  21-day realized volatility stays near **10% annualized** (capped at 1.0×, no leverage,
+  5-pt no-trade band). Excess risk sits in T-bills.
+- **50% Tactical Sleeve (Dual-Momentum Adaptive Asset Allocation):** Every month-end,
+  ranks all 9 ETFs by blended `{3m, 6m, 12m}` Sharpe momentum (average compounded excess
+  return over T-bills divided by 63-day realized vol), selects the **Top-4** with 1-rank
+  hysteresis, weights them by inverse 63-day volatility, and moves any selected ETF with
+  non-positive average excess return over T-bills into cash.
+- **Unified Netted Ledger & Next-Close Execution (`EXEC_LAG = 1`):** Both sleeves
+  combine into one portfolio target so opposite `SPY` trades net out before costs.
+  Decisions made after close $t-1$ fill at close $t$ (`EXEC_LAG = 1`), with a 5% L1
+  turnover skip threshold and 5 bps one-way transaction costs on all risky ETF buys+sells
+  (also stress-tested at 10 bps).
 
-The cost is 5 bps per unit of notional traded, on sector trades and overlay
-changes alike.
+### 3. Discretionary Black-Litterman User Views
+Users can add absolute (`GLD +5% over equilibrium`) or relative (`SPY beats EFA by 4%`)
+views on the Dashboard or Backtest page. With risky anchor $x_0$ (NAV fractions summing
+to $b = \sum x_0$, cash $= 1 - b$), the engine solves in normalized risky weights
+$u_0 = x_0 / b$ using a 252-day Ledoit-Wolf covariance $\Sigma$, effective risk aversion
+$\delta_{\text{eff}} = b\delta$, prior $\pi = \delta_{\text{eff}}\Sigma u_0$,
+He-Litterman posterior $\mu_{\text{BL}}$, and a fixed-$\Sigma$ long-only QP (`|u - u_0| <= 15%`),
+then scales back by $b$. Empty or neutral ($Q = P\pi$) views return $x_0$ exactly.
 
-Parameters were chosen on 2007-2021 (dev). 2022 onward was held out.
+---
 
-**One honest caveat:** after the hold-out had been viewed once, the ML
-confidence model was switched off. That decision rested on dev-period evidence,
-but it means the current configuration's hold-out numbers are **post-hoc**. The
-first, clean look is shown alongside. Every look at the hold-out is recorded in
-[`backend/research_holdout_log.jsonl`](backend/research_holdout_log.jsonl)
-with the exact configuration used.
+## Results (Backtest, Net of Costs, `EXEC_LAG = 1`)
+
+All strategies are evaluated on identical dates (`2007-02-08` to `2026-12-08`), next-close
+execution (`EXEC_LAG = 1`), lagged `^IRX` T-bill accrual, and 5 bps one-way costs on
+risky ETF turnover (10 bps stress test also reported in `RESEARCH_LOG.md`).
+
+> **Honest Disclosure:** `2022–2026` was previously inspected for earlier models (`bl-2.0`
+> and the rejected `bl-3.0`), so `2022–2026` numbers for `bl-4.0` (config `f60ceecf888d`)
+> are a **previously inspected, post-hoc regime stress test**. Every hold-out run is
+> permanently logged in [`backend/research_holdout_log.jsonl`](backend/research_holdout_log.jsonl).
+> True out-of-sample validation begins prospectively on the `track-record` branch.
 
 | Period | Strategy | CAGR | Vol | Sharpe | Max DD |
-|---|---|---|---|---|---|
-| Dev 2007-2021 | This model | 8.8% | 10.1% | 0.81 | -23.7% |
-| | SPY with the same vol overlay | 7.9% | 10.3% | 0.72 | -23.8% |
-| | BL portfolio, no overlay | 11.4% | 18.4% | 0.64 | -47.3% |
-| | Market equilibrium (no views) | 10.7% | 20.0% | 0.57 | -54.2% |
-| | SPY buy & hold | 10.6% | 20.2% | 0.56 | -55.2% |
-| Hold-out 2022 to Jun 2026, current config (post-hoc) | This model | 8.8% | 10.6% | 0.48 | -12.7% |
-| | SPY with the same vol overlay | 9.2% | 10.7% | 0.50 | -13.9% |
-| | BL portfolio, no overlay | 13.2% | 15.8% | 0.62 | -20.0% |
-| | Market equilibrium (no views) | 12.4% | 17.5% | 0.53 | -24.4% |
-| | SPY buy & hold | 12.1% | 17.6% | 0.51 | -24.5% |
-| Hold-out, first look (ML on, clean) | This model | 8.2% | 10.6% | 0.42 | -13.9% |
-| | BL portfolio, no overlay | 12.5% | 15.6% | 0.57 | -21.9% |
+|---|---|---:|---:|---:|---:|
+| **Dev 2007–2021** | **`bl-4.0` Core + Tactical (this model)** | **7.6%** | **8.2%** | **0.84** | **-11.5%** |
+| | Tactical Dual-Momentum (no core) | 7.2% | 8.9% | 0.74 | -12.5% |
+| | SPY + 10% vol overlay (core only) | 7.5% | 10.4% | 0.68 | -24.1% |
+| | 60/40 SPY / IEF | 8.8% | 10.9% | 0.76 | -31.7% |
+| | Risk-matched 45/55 SPY / IEF | 7.9% | 7.9% | 0.90 | -21.9% |
+| | SPY buy & hold | 10.5% | 20.3% | 0.56 | -55.2% |
+| **Post-Hoc 2022–2026** | **`bl-4.0` Core + Tactical (this model)** | **8.5%** | **9.7%** | **0.48** | **-9.1%** |
+| *(config `f60ceecf888d`)* | Tactical Dual-Momentum (no core) | 8.2% | 10.3% | 0.43 | -10.8% |
+| | SPY + 10% vol overlay (core only) | 8.0% | 10.7% | 0.40 | -12.2% |
+| | 60/40 SPY / IEF | 5.7% | 11.2% | 0.19 | -21.0% |
+| | Risk-matched 45/55 SPY / IEF | 3.9% | 9.3% | 0.03 | -19.7% |
+| | SPY buy & hold | 10.2% | 17.5% | 0.41 | -24.5% |
+| **Full 20 Years 2007–2026** | **`bl-4.0` Core + Tactical (5 bps / 10 bps)** | **7.7% / 7.6%** | **8.6%** | **0.73 / 0.71** | **-11.5%** |
+| | Risk-matched 45/55 SPY / IEF | 6.9% | 8.3% | 0.66 | -21.9% |
+| | `bl-2.1` incumbent (11 US sectors) | 8.0% | 10.2% | 0.66 | -25.7% |
+| | 60/40 SPY / IEF | 8.0% | 11.0% | 0.61 | -31.7% |
+| | SPY buy & hold | 10.4% | 19.6% | 0.53 | -55.2% |
 
-**Is any of this signal?** Block-bootstrap 90% intervals (21-day blocks, 2,000
-resamples) for differences in Sharpe ratio:
+**Block-bootstrap 90% Sharpe-difference intervals (`bl-4.0`, 2,000 resamples, 21-day blocks):**
 
-| Comparison | Dev 2007-2021 | Hold-out 2022-2026 |
-|---|---|---|
-| This model vs SPY with the same overlay | +0.09 (-0.01 to +0.20) | -0.02 (-0.27 to +0.22) |
-| BL no overlay vs market equilibrium (what the views add) | +0.07 (-0.01 to +0.15) | +0.09 (-0.13 to +0.29) |
-| BL no overlay vs SPY | +0.08 (-0.00 to +0.17) | +0.10 (-0.12 to +0.31) |
+| Comparison | Dev 2007–2021 (5 bps) | Post-Hoc 2022–2026 (5 bps) | Full 20 Years (10 bps) |
+|---|---|---|---|
+| `bl-4.0` vs SPY buy & hold | +0.28 (-0.03 to +0.56, 93% > 0) | +0.06 (-0.31 to +0.44, 60% > 0) | +0.18 (-0.06 to +0.42, 89% > 0) |
+| `bl-4.0` vs SPY + 10% vol overlay | +0.16 (-0.04 to +0.38, 89% > 0) | +0.07 (-0.20 to +0.36, 67% > 0) | +0.12 (-0.05 to +0.30, 88% > 0) |
+| `bl-4.0` vs Tactical DM (no core) | +0.10 (-0.15 to +0.34, 76% > 0) | +0.04 (-0.25 to +0.33, 60% > 0) | +0.07 (-0.13 to +0.26, 71% > 0) |
+| `bl-4.0` vs 60/40 SPY / IEF | +0.08 (-0.22 to +0.36, 65% > 0) | +0.28 (-0.13 to +0.70, 87% > 0) | +0.10 (-0.14 to +0.32, 75% > 0) |
+| `bl-4.0` vs Risk-matched 45/55 | -0.07 (-0.38 to +0.23, 35% > 0) | +0.44 (-0.04 to +0.92, 94% > 0) | +0.05 (-0.20 to +0.29, 61% > 0) |
 
-What these numbers support:
+**What these numbers support:**
+- **Dramatic drawdown compression across every major shock:** -11.5% worst drawdown over
+  20 years (GFC 2008: -9.6%, COVID 2020: -11.5%, Rate Shock 2022: -8.2%) vs -55.2% for
+  SPY, -31.7% for 60/40, and -21.9% for risk-matched 45/55, with max underwater time cut
+  to 464 trading days (vs 1,223 for SPY and 745 for 60/40).
+- **Dynamic regime adaptation:** Bond exposure shifted automatically from 23% in
+  2007–2021 down to 4% in 2022–2026 while real assets (`GLD`/`DBC`) doubled from 5% to 10%.
+- **Honest caveats:** Turnover averages ~3.17×/yr (~16 bps/yr at 5 bps, ~32 bps/yr at
+  10 bps) and is best suited for tax-advantaged accounts; `DBC` issues a US Schedule K-1
+  (omitting `DBC` still yields 0.71 / 0.69 20-year Sharpe and -9.0% 2022–2026 MaxDD).
+  Statistical Sharpe-difference intervals over 20 years remain wide; the live track
+  record is the true prospective test.
 
-- **No detectable edge from the views in either direction.** On dev, the views
-  look mildly positive, with intervals just touching zero. The hold-out is one
-  4.5-year regime, and its intervals are wide enough to be consistent with
-  both "the views add nothing" and "the views add something small". Neither
-  "it works" nor "it lost" is supported.
-- **The overlay works as insurance, at a price.** In the hold-out it cut the
-  max drawdown from about -20% to -13% and volatility from about 16% to 11%,
-  and cost about 4.4 points of CAGR in a V-shaped market. The backtest page can
-  switch it off.
-- **Backtests are not live results.** Earlier versions of this project were
-  evaluated on the full history, so some indirect influence on design choices
-  can't be ruled out. The live track record is the real test.
-
-## Backtest mechanics and known limitations
-
-**What the backtest gets right (each item has a unit test):**
-- **Point-in-time decisions.** A decision for day X uses prices through the
-  close before X and is held, drifting, until the next rebalance. Consecutive
-  periods share their boundary close, so no days are dropped. Skipped
-  (low-turnover) rebalances keep drifting.
-- **Realistic costs.** Costs are charged on the full notional traded, measured
-  against the drifted weights.
-- **Benchmarks on equal terms.** Every backtest also reports SPY, SPY with the
-  same overlay, the BL portfolio without the overlay, the market equilibrium,
-  inverse-vol sectors, equal-weight sectors and 60/40 SPY/IEF. They use the same
-  dates and the same costs.
-
-**The dev/hold-out split is a convention, not a guarantee.** Nothing in code can
-stop someone from looking at the hold-out and then changing `engine.py`.
-`research.py` makes that visible:
-- Every `--holdout` run appends the full engine configuration and its hash to
-  the committed log.
-- It warns loudly when the hold-out has already been seen under a different
-  configuration.
-
-**Limitations:**
-- **Back-filled history.** XLC (launched 2018) and XLRE (2015) are back-filled
-  with VOX and VNQ, which are related but not identical exposures.
-- **Approximate market weights.** The weights inferred from SPY's returns are
-  an estimate. They are noisy for highly correlated sectors, and some small
-  sectors can come out at 0%.
-- **Hindsight in the setup.** Choosing the 11 sector ETFs as the universe, and
-  low-vol and momentum as view families, are decisions made with knowledge of
-  the published literature on those effects.
-- **Data source.** Prices come from Yahoo Finance via `yfinance`, with adjusted
-  closes.
+---
 
 ## Live track record
 
-`.github/workflows/track-record.yml` runs every weekday after the US close. It
-appends the model's current position (sector weights and invested fraction) to
-`backend/track_record/recommendations.csv` on the separate `track-record`
-branch. The backend's `/track_record` endpoint and the **Live Record** page
-measure performance going forward from each entry.
-
-- **Backtest consistency (`bl-2.1`).** From `bl-2.1` onward, each daily row
-  records the position held by the backtested strategy (`BLEngine.live_state`:
-  quarterly sector rebalances with the 5% turnover skip threshold, drift in
-  between, and the 5-pt banded volatility overlay). Earlier `bl-2.0` rows
-  (Oct–Dec 2026) recorded each day's fresh optimum without the quarterly
-  schedule or exposure band.
-- **Gaps.** Any missing trading days between recorded rows (for example, the
-  Oct 9 – Dec 4, 2026 outage while the recorder workflow was broken) are
-  detected and reported by `/track_record` and the **Live Record** page; the
-  evaluation assumes the last recorded position was held through each gap.
-
-**How much to trust the log.** It is append-only by convention, with checks:
-- **History check.** Each run verifies that every past version of the CSV only
-  ever gained rows at the end (`backend/verify_track_record.py`), and fails
-  otherwise.
-- **Independent record.** Each run writes the file's SHA-256 into the run
-  summary, so GitHub's Actions history independently records what the file
-  looked like each day.
-- **Branch protection.** The `track-record` branch is meant to block
-  force-pushes and deletion.
-
-Even so, this is not cryptographic tamper-evidence. Someone with admin rights
-could disable the protection and rewrite history consistently, and git
-timestamps can be set to anything. Real notarisation would need an external
-anchor such as OpenTimestamps.
+`.github/workflows/track-record.yml` runs every weekday after the US close and appends
+`BLEngine.live_state()` to `backend/track_record/recommendations.csv` on the
+`track-record` branch. `track_record.py` reports any recording gaps, model-version
+transitions (`bl-2.0 -> bl-2.1 -> bl-4.0`), and schema-incompatible rows.
 
 ## Tech stack
 
-- **Backend:** Python, FastAPI, NumPy, pandas, SciPy, cvxpy, PyPortfolioOpt
-  (Ledoit-Wolf covariance), scikit-learn.
+- **Backend:** Python, FastAPI, NumPy, pandas, SciPy, cvxpy, PyPortfolioOpt (Ledoit-Wolf).
 - **Frontend:** React, Vite, Recharts, Tailwind CSS.
 - **Data:** Yahoo Finance (`yfinance`), cached in `backend/app/data/prices.parquet`.
 
@@ -202,7 +133,7 @@ pip install -r requirements.txt
 python main.py                 # API on :8000
 pytest -q                      # unit tests (synthetic data, no network)
 python research.py             # dev-period sweeps and bootstrap intervals
-python research.py --holdout   # also the hold-out (logged)
+python research.py --holdout   # also evaluates 2022+ (logged)
 
 cd frontend
 npm install

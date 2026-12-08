@@ -17,15 +17,21 @@ const COLORS = [
 ];
 
 const SECTOR_MAP = {
-  'XLK': 'Technology', 'XLF': 'Financials', 'XLE': 'Energy', 'XLV': 'Healthcare',
-  'XLI': 'Industrials', 'XLC': 'Communication', 'XLP': 'Staples', 'XLU': 'Utilities',
-  'XLY': 'Discretionary', 'XLB': 'Materials', 'XLRE': 'Real Estate'
+  'SPY': 'US Equities',
+  'EFA': 'Int\'l Developed Equities',
+  'EEM': 'Emerging Markets',
+  'VNQ': 'US Real Estate (REITs)',
+  'IEF': '7-10y US Treasuries',
+  'TLT': '20+y US Treasuries',
+  'TIP': 'US TIPS (Inflation)',
+  'GLD': 'Gold',
+  'DBC': 'Broad Commodities',
 };
 
 const TEMPLATES = {
-  ai_boom: { name: "AI Tech Supercycle", views: [{ ticker: 'XLK', value: 0.15, confidence: 0.80 }, { ticker: 'XLC', value: 0.10, confidence: 0.60 }] },
-  inflation: { name: "Inflation Hedge", views: [{ ticker: 'XLE', value: 0.12, confidence: 0.70 }, { ticker: 'XLB', value: 0.08, confidence: 0.60 }] },
-  recession: { name: "Defensive / Recession", views: [{ ticker: 'XLP', value: 0.08, confidence: 0.75 }, { ticker: 'XLV', value: 0.08, confidence: 0.70 }] }
+  us_growth: { name: "US Equity Outperformance", views: [{ ticker: 'SPY', value: 0.10, confidence: 0.70 }, { ticker: 'VNQ', value: 0.06, confidence: 0.55 }] },
+  inflation: { name: "Inflation Hedge", views: [{ ticker: 'GLD', value: 0.10, confidence: 0.70 }, { ticker: 'DBC', value: 0.10, confidence: 0.65 }, { ticker: 'TIP', value: 0.05, confidence: 0.60 }] },
+  recession: { name: "Flight to Safety", views: [{ ticker: 'TLT', value: 0.10, confidence: 0.75 }, { ticker: 'IEF', value: 0.06, confidence: 0.70 }, { ticker: 'GLD', value: 0.06, confidence: 0.60 }] }
 };
 
 export default function Dashboard() {
@@ -35,8 +41,8 @@ export default function Dashboard() {
   const [scenarioViews, setScenarioViews] = useState([]);
   const [mcData, setMcData] = useState(null);
   const [activeTab, setActiveTab] = useState("simple");
-  const [newView, setNewView] = useState({ ticker: 'XLK', value: 0.05, confidence: 0.50 });
-  const [pairView, setPairView] = useState({ assetA: 'XLK', assetB: 'XLE', diff: 0.05, confidence: 0.50 });
+  const [newView, setNewView] = useState({ ticker: 'SPY', value: 0.05, confidence: 0.50 });
+  const [pairView, setPairView] = useState({ assetA: 'GLD', assetB: 'TLT', diff: 0.05, confidence: 0.50 });
   const [error, setError] = useState(null);
   const [mcLoading, setMcLoading] = useState(false);
 
@@ -220,14 +226,14 @@ export default function Dashboard() {
               )}
             </div>
             <div className="flex justify-between mt-2 text-[11px] uppercase font-bold tracking-wider">
-              <span className="text-blue-400">Invested in sectors</span>
+              <span className="text-blue-400">Invested in multi-asset ETFs</span>
               <span className="text-slate-400">Cash buffer</span>
             </div>
             {data.live && (
               <div className="mt-4 pt-4 border-t border-slate-700 text-xs text-slate-400 space-y-2">
                 <p>
                   <span className="font-bold text-slate-300">Live portfolio</span> (what the tracked strategy holds; the
-                  sectors are rebalanced quarterly, the cash buffer only moves when the target shifts by more than 5 points):
+                  tactical ETFs rebalance monthly (month-end), the core SPY sleeve resizes only outside a 5-pt vol band, and trades execute next-close):
                   last rebalance <span className="font-mono text-slate-300">{data.live.last_rebalance || 'n/a'}</span>,
                   next in about <span className="font-mono text-slate-300">{data.live.next_rebalance_in_days}</span> trading days.
                 </p>

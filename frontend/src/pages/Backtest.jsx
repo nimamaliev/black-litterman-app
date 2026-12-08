@@ -4,21 +4,21 @@ import { API_BASE } from '../config';
 import { LineChart, Line, AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
 import { Play, Activity, Calendar, Plus, TrendingUp, AlertTriangle, HelpCircle, Info } from 'lucide-react';
 
-const SECTOR_MAP = Object.keys({'XLK':1,'XLF':1,'XLE':1,'XLV':1,'XLI':1,'XLC':1,'XLP':1,'XLU':1,'XLY':1,'XLB':1,'XLRE':1});
+const SECTOR_MAP = Object.keys({'SPY':1,'EFA':1,'EEM':1,'VNQ':1,'IEF':1,'TLT':1,'TIP':1,'GLD':1,'DBC':1});
 
 export default function Backtest() {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
 
   // Period Config
-  const [startDate, setStartDate] = useState("2007-01-01");
+  const [startDate, setStartDate] = useState("2007-02-08");
   const [endDate, setEndDate] = useState(new Date().toISOString().split("T")[0]);
   const [overlay, setOverlay] = useState(true);
 
   // View Config
   const [views, setViews] = useState([]);
   const [newView, setNewView] = useState({
-    ticker: 'XLK',
+    ticker: 'GLD',
     value: 0.05,
     confidence: 0.50,
     start_date: "",  // New

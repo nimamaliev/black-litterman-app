@@ -51,3 +51,38 @@ def test_evaluate_reports_gaps_and_model_versions(engine):
     assert res["model_versions"][1]["rows"] == 1
     assert "gap" in res["message"]
     assert "version" in res["message"]
+
+
+def test_evaluate_handles_nan_weights_on_valid_unit_sum_row(engine):
+    idx = engine.asset_prices.index
+    d0 = idx[-5]
+    row = {
+        "data_date": str(d0.date()),
+        "recorded_at_utc": "2020-01-01T00:00:00Z",
+        "model_version": MODEL_VERSION,
+        "invested": 0.8,
+        f"w_{engine.tickers[0]}": float("nan"),
+        f"w_{engine.tickers[1]}": 1.0,
+    }
+    res = track_record.evaluate(pd.DataFrame([row]), engine)
+    assert res["metrics"] is not None
+    assert all(pd.notna(v) for v in res["portfolio"])
+    assert res["records"][0]["weights"][engine.tickers[0]] == 0.0
+    assert res["records"][0]["weights"][engine.tickers[1]] == pytest.approx(1.0)
+    assert res["incompatible_rows"] == []
+
+
+def test_evaluate_flags_incompatible_non_unit_weight_rows(engine):
+    idx = engine.asset_prices.index
+    d0 = idx[-5]
+    row = {
+        "data_date": str(d0.date()),
+        "recorded_at_utc": "2020-01-01T00:00:00Z",
+        "model_version": "legacy-schema",
+        "invested": 0.8,
+        f"w_{engine.tickers[0]}": float("nan"),
+        f"w_{engine.tickers[1]}": 0.5,
+    }
+    res = track_record.evaluate(pd.DataFrame([row]), engine)
+    assert res["incompatible_rows"] == [str(d0.date())]
+    assert "do not sum to 1.0" in res["message"]
