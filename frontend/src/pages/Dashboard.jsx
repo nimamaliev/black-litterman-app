@@ -42,8 +42,6 @@ export default function Dashboard() {
 
   const today = new Date().toISOString().split("T")[0];
 
-  useEffect(() => { runScenario(); }, []);
-
   const runScenario = () => {
     const payload = { views: scenarioViews, date: targetDate || null };
     setLoading(true);
@@ -57,12 +55,24 @@ export default function Dashboard() {
       });
   };
 
+  useEffect(() => {
+    axios.post(`${API_BASE}/recommendation/scenario`, { views: [], date: null })
+      .then(res => { setData(res.data); setLoading(false); setMcData(null); })
+      .catch(err => {
+        console.error(err);
+        setLoading(false);
+        setError("Could not reach the engine. The server may be waking up from sleep (cold start can take ~60s). Please retry in a moment.");
+      });
+  }, []);
+
   const runMonteCarlo = () => {
     if (!data) return;
     setMcLoading(true);
+    const mu = data.metrics.invested_expected_return ?? data.metrics.expected_return;
+    const sigma = data.metrics.invested_volatility ?? data.metrics.volatility;
     axios.post(`${API_BASE}/simulation/monte_carlo`, {
-      mu: data.metrics.expected_return,
-      sigma: data.metrics.volatility,
+      mu,
+      sigma,
       days: 252
     }).then(res => {
       // Merge sample paths into the main data array for Recharts
@@ -119,7 +129,7 @@ export default function Dashboard() {
   if (loading || !data) return <div className="flex items-center justify-center h-screen text-blue-400 font-mono animate-pulse">Calibrating defensive allocation...</div>;
 
   const sortedSectors = Object.entries(data.weights).sort((a, b) => b[1] - a[1]);
-  const chartData = sortedSectors.filter(([_, v]) => v > 0.001).map(([n, v]) => ({ name: n, fullName: SECTOR_MAP[n], value: v }));
+  const chartData = sortedSectors.filter(([, v]) => v > 0.001).map(([n, v]) => ({ name: n, fullName: SECTOR_MAP[n], value: v }));
 
   const legendData = Object.keys(SECTOR_MAP).map(ticker => ({
     ticker,
@@ -213,6 +223,21 @@ export default function Dashboard() {
               <span className="text-blue-400">Invested in sectors</span>
               <span className="text-slate-400">Cash buffer</span>
             </div>
+            {data.live && (
+              <div className="mt-4 pt-4 border-t border-slate-700 text-xs text-slate-400 space-y-2">
+                <p>
+                  <span className="font-bold text-slate-300">Live portfolio</span> (what the tracked strategy holds; the
+                  sectors are rebalanced quarterly, the cash buffer only moves when the target shifts by more than 5 points):
+                  last rebalance <span className="font-mono text-slate-300">{data.live.last_rebalance || 'n/a'}</span>,
+                  next in about <span className="font-mono text-slate-300">{data.live.next_rebalance_in_days}</span> trading days.
+                </p>
+                <p className="font-mono text-slate-300">
+                  {Object.entries(data.live.held_weights).sort((a, b) => b[1] - a[1]).filter(([, w]) => w > 0.005)
+                    .map(([t, w]) => `${t} ${(w * 100).toFixed(0)}%`).join(' · ')}
+                </p>
+                <p>The weights below are today&apos;s optimum{scenarioViews.length ? ' with your views' : ''}; the live portfolio moves to the model&apos;s optimum only on rebalance dates.</p>
+              </div>
+            )}
           </div>
         )}
 
@@ -270,7 +295,7 @@ export default function Dashboard() {
               <PieChart>
                 <Pie
                   data={chartData} cx="50%" cy="50%" innerRadius={80} outerRadius={120} paddingAngle={4} dataKey="value" stroke="none"
-                  label={({ cx, cy, midAngle, innerRadius, outerRadius, percent, index }) => {
+                  label={({ cx, cy, midAngle, outerRadius, percent, index }) => {
                     const RADIAN = Math.PI / 180;
                     const radius = outerRadius * 1.25;
                     const x = cx + radius * Math.cos(-midAngle * RADIAN);
@@ -421,7 +446,8 @@ export default function Dashboard() {
                    <div className="flex items-start gap-2 border-b border-slate-700 pb-2 mb-2">
                      <Info size={14} className="text-blue-400 shrink-0 mt-0.5" />
                      <p>
-                       <strong>How to read this:</strong> We ran 5,000 simulations.
+                       <strong>How to read this:</strong> We ran {mcData.count.toLocaleString()} simulations
+                       {data.exposure ? ` at the current ${(data.exposure.invested * 100).toFixed(0)}% invested / ${(data.exposure.cash * 100).toFixed(0)}% cash mix` : ''}.
                        The dark cone is the 90% probability range. The inner blue cone is the likely (50%) range.
                        Thin lines are random possible futures.
                      </p>

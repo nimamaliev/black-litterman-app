@@ -303,3 +303,45 @@ def test_ml_labels_are_only_used_once_observable(engine, monkeypatch):
     assert usable["known_at"].max() <= i - 1
     _, info = engine._view_confidence(i, eng.VIEW_SIGNALS[0])
     assert info["train_rows"] == len(usable)
+
+
+def test_live_state_follows_backtest_schedule_and_overlay(engine):
+    n = len(engine.asset_prices)
+    s1 = engine.live_state(end_pos=n - 1)
+    s2 = engine.live_state(end_pos=n)
+    assert s1 is not None and s2 is not None
+    assert abs(s2["held_weights"].sum() - 1.0) < 1e-6
+    assert 0.0 <= s2["invested"] <= 1.0
+
+    # Between quarterly rebalances, held weights only drift by one day's return.
+    if not s2["rebalanced_today"]:
+        r_day = engine.asset_prices[engine.tickers].iloc[n - 1] / engine.asset_prices[engine.tickers].iloc[n - 2]
+        drifted = s1["held_weights"] * r_day
+        drifted = drifted / drifted.sum()
+        assert np.allclose(s2["held_weights"].values, drifted.values, atol=1e-9)
+
+    # run_scenario agrees with live_state on exposure and exposes scaled metrics.
+    rec = engine.run_scenario([])
+    assert rec["exposure"]["invested"] == pytest.approx(s2["invested"])
+    assert rec["live"]["as_of"] == s2["as_of"]
+    rf = rec["metrics"]["risk_free"]
+    exp = rec["exposure"]["invested"]
+    assert rec["metrics"]["invested_expected_return"] == pytest.approx(
+        exp * (rec["metrics"]["expected_return"] - rf) + rf
+    )
+    assert rec["metrics"]["invested_volatility"] == pytest.approx(
+        exp * rec["metrics"]["volatility"]
+    )
+
+
+def test_invalid_dates_do_not_raise(engine):
+    assert "error" in engine.run_scenario([], target_date="not-a-date")
+    res = engine.run_backtest(
+        "2018-06-01",
+        "2019-06-01",
+        [{"ticker": "XLK", "value": 0.05, "confidence": 0.5, "start_date": "bad", "end_date": "also-bad"}],
+        include_benchmarks=False,
+    )
+    assert "error" not in res
+    assert any("could not parse" in w for w in res["warnings"])
+

@@ -156,10 +156,21 @@ stop someone from looking at the hold-out and then changing `engine.py`.
 ## Live track record
 
 `.github/workflows/track-record.yml` runs every weekday after the US close. It
-appends the model's current recommendation (sector weights and invested
-fraction) to `backend/track_record/recommendations.csv` on the separate
-`track-record` branch. The backend's `/track_record` endpoint and the
-**Live Record** page measure performance going forward from each entry.
+appends the model's current position (sector weights and invested fraction) to
+`backend/track_record/recommendations.csv` on the separate `track-record`
+branch. The backend's `/track_record` endpoint and the **Live Record** page
+measure performance going forward from each entry.
+
+- **Backtest consistency (`bl-2.1`).** From `bl-2.1` onward, each daily row
+  records the position held by the backtested strategy (`BLEngine.live_state`:
+  quarterly sector rebalances with the 5% turnover skip threshold, drift in
+  between, and the 5-pt banded volatility overlay). Earlier `bl-2.0` rows
+  (Oct–Dec 2026) recorded each day's fresh optimum without the quarterly
+  schedule or exposure band.
+- **Gaps.** Any missing trading days between recorded rows (for example, the
+  Oct 9 – Dec 4, 2026 outage while the recorder workflow was broken) are
+  detected and reported by `/track_record` and the **Live Record** page; the
+  evaluation assumes the last recorded position was held through each gap.
 
 **How much to trust the log.** It is append-only by convention, with checks:
 - **History check.** Each run verifies that every past version of the CSV only

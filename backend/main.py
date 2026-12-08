@@ -3,16 +3,17 @@ import json
 import logging
 import threading
 import time
+from datetime import datetime
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from typing import Dict, List, Optional, Any
 import uvicorn
 # --- FIXED IMPORTS ---
 from app import data_loader       # Changed from . import data_loader
-from app.engine import BLEngine   # Changed from .engine import BLEngine
+from app.engine import BLEngine, LIVE_ANCHOR_DATE   # Changed from .engine import BLEngine
 from app.growth_engine import GrowthEngine
 from app import track_record
 # ---------------------
@@ -57,8 +58,9 @@ def _refresh_engine_in_background():
     _warm_engine(bl_engine)
 
 
-# Must match the frontend Backtest page's default start date.
-_DEFAULT_BACKTEST_START = "2007-01-01"
+# Must match the frontend Backtest page's default start date. It is also the
+# live schedule's anchor, so warming this backtest warms the live state too.
+_DEFAULT_BACKTEST_START = LIVE_ANCHOR_DATE
 
 
 def _warm_engine(engine):
@@ -114,25 +116,51 @@ app.add_middleware(
 )
 
 
-# --- UPDATED DATA MODELS ---
+# --- REQUEST MODELS ---
+# Bounds here only reject malformed or abusive input. Values inside them that
+# the model would not use as-is (e.g. a 50% view) are capped by the engine,
+# which reports the capping in the response's "warnings".
+MAX_VIEWS = 20
+
+
+def _check_date(value: Optional[str]) -> Optional[str]:
+    if value in (None, ""):
+        return None
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        raise ValueError("dates must be YYYY-MM-DD")
+    return value
+
+
 class View(BaseModel):
-    ticker: str
-    value: float
-    confidence: float
-    versus: Optional[str] = None  # relative view: `ticker` beats `versus` by `value`
+    ticker: str = Field(max_length=10)
+    value: float = Field(ge=-1.0, le=1.0, allow_inf_nan=False)
+    confidence: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    versus: Optional[str] = Field(default=None, max_length=10)  # relative view: `ticker` beats `versus` by `value`
     start_date: Optional[str] = None  # Optional Start Date (applied in backtest)
     end_date: Optional[str] = None  # Optional End Date (applied in backtest)
 
+    @field_validator("start_date", "end_date")
+    @classmethod
+    def _valid_dates(cls, v):
+        return _check_date(v)
+
 
 class ScenarioRequest(BaseModel):
-    views: List[View]
+    views: List[View] = Field(default_factory=list, max_length=MAX_VIEWS)
     date: Optional[str] = None
+
+    @field_validator("date")
+    @classmethod
+    def _valid_date(cls, v):
+        return _check_date(v)
 
 
 class MonteCarloRequest(BaseModel):
-    mu: float
-    sigma: float
-    days: int = 252
+    mu: float = Field(ge=-1.0, le=1.0, allow_inf_nan=False)
+    sigma: float = Field(ge=0.0, le=2.0, allow_inf_nan=False)
+    days: int = Field(default=252, ge=2, le=1260)
 
 
 class RecommendationResponse(BaseModel):
@@ -145,8 +173,15 @@ class RecommendationResponse(BaseModel):
 class BacktestRequest(BaseModel):
     start_date: str
     end_date: str
-    views: List[View]
+    views: List[View] = Field(default_factory=list, max_length=MAX_VIEWS)
     overlay: bool = True  # apply the volatility-targeting overlay
+
+    @field_validator("start_date", "end_date")
+    @classmethod
+    def _valid_dates(cls, v):
+        if not v:
+            raise ValueError("start_date and end_date are required")
+        return _check_date(v)
 
 
 # --- ENDPOINTS ---
@@ -162,7 +197,7 @@ def run_scenario(request: ScenarioRequest):
         raise HTTPException(status_code=503, detail="Engine not ready")
 
     # Dashboard scenario usually ignores dates (applies "Now"), but passing just in case
-    result = bl_engine.run_scenario([v.dict() for v in request.views], target_date=request.date)
+    result = bl_engine.run_scenario([v.model_dump() for v in request.views], target_date=request.date)
     if "error" in result:
         raise HTTPException(status_code=400, detail=result["error"])
     return result
@@ -181,7 +216,7 @@ def run_backtest(request: BacktestRequest):
         raise HTTPException(status_code=503, detail="Engine not ready")
 
     engine = bl_engine
-    views = [v.dict() for v in request.views]
+    views = [v.model_dump() for v in request.views]
     key = json.dumps([request.start_date, request.end_date, views, request.overlay], sort_keys=True)
 
     with _backtest_lock:
@@ -230,15 +265,27 @@ def get_track_record():
 # --- GROWTH STRATEGY (volatility-managed SPY) ---
 class GrowthScenarioRequest(BaseModel):
     date: Optional[str] = None
-    target_vol: float = 0.20
-    max_leverage: float = 1.5
+    target_vol: float = Field(default=0.20, allow_inf_nan=False)
+    max_leverage: float = Field(default=1.5, allow_inf_nan=False)
+
+    @field_validator("date")
+    @classmethod
+    def _valid_date(cls, v):
+        return _check_date(v)
 
 
 class GrowthBacktestRequest(BaseModel):
     start_date: str
     end_date: str
-    target_vol: float = 0.20
-    max_leverage: float = 1.5
+    target_vol: float = Field(default=0.20, allow_inf_nan=False)
+    max_leverage: float = Field(default=1.5, allow_inf_nan=False)
+
+    @field_validator("start_date", "end_date")
+    @classmethod
+    def _valid_dates(cls, v):
+        if not v:
+            raise ValueError("start_date and end_date are required")
+        return _check_date(v)
 
 
 @app.post("/growth/scenario")
