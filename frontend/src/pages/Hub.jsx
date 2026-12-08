@@ -20,13 +20,13 @@ const STRATEGIES = [
     accent: 'blue',
     icon: Shield,
     blurb:
-      'A Black-Litterman sector model: it starts from the S&P 500\'s own sector mix, tilts it with low-volatility and momentum views, and a volatility-targeting overlay scales into cash when markets turn turbulent.',
-    bestFor: 'Recessions \u00b7 bear markets \u00b7 high-volatility regimes',
+      'A 9-ETF multi-asset Core + Tactical model (bl-4.0): 50% volatility-managed US equities (SPY) plus 50% Dual-Momentum multi-asset rotation across equities, Treasuries, TIPS, gold, and commodities with a T-bill escape valve and Black-Litterman user views.',
+    bestFor: 'All regimes \u00b7 equity crashes \u00b7 rising-rate / inflation shocks',
     metrics: [
-      { label: 'Sharpe 2022\u201326* (SPY 0.51)', value: '0.48' },
-      { label: 'Sharpe 2007\u201321 (SPY 0.56)', value: '0.81' },
-      { label: 'Max DD 2007\u201326 (SPY -55%)', value: '-24%' },
-      { label: 'CAGR 2007\u201326 (SPY 10.9%)', value: '8.6%' },
+      { label: 'Sharpe 2022\u201326* (SPY 0.41)', value: '0.48' },
+      { label: 'Sharpe 2007\u201321 (SPY 0.56)', value: '0.84' },
+      { label: 'Max DD 2007\u201326 (SPY -55%)', value: '-11.5%' },
+      { label: 'CAGR 2007\u201326 (SPY 10.4%)', value: '7.7%' },
     ],
   },
   {

@@ -36,27 +36,27 @@ import pandas as pd
 import app.engine as eng
 from app import data_loader
 
-DEV_START, DEV_END = "2007-01-01", "2021-12-31"
+DEV_START, DEV_END = "2007-02-08", "2021-12-31"
 HOLDOUT_START = "2022-01-01"
 HOLDOUT_LOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "research_holdout_log.jsonl")
 
 # Sharpe-difference intervals: (strategy, comparator) pairs from the benchmark table.
 PAIRS = [
+    ("Black-Litterman (this model)", "SPY buy & hold"),
     ("Black-Litterman (this model)", "SPY with the same vol overlay"),
-    ("Black-Litterman, no overlay", "Market equilibrium (no views)"),
-    ("Black-Litterman, no overlay", "SPY buy & hold"),
+    ("Black-Litterman (this model)", "Tactical Dual-Momentum (no core)"),
+    ("Black-Litterman (this model)", "60/40 SPY / IEF"),
+    ("Black-Litterman (this model)", "Risk-matched 45/55 SPY / IEF"),
 ]
 BOOT_REPS = 2000
 BOOT_BLOCK = 21          # trading days per block (keeps a month of autocorrelation)
 
-# One-at-a-time sweeps around the current engine defaults.
+# One-at-a-time sensitivity checks around the current engine defaults on DEV.
 SWEEPS = {
-    "VIEW_SIGNALS": [("mom_12_1",), ("mom_rev",), ("low_vol",), ("low_vol", "mom_rev")],
-    "VIEW_IR": [0.25, 0.5, 1.0],
-    "REBALANCE_FREQ": [21, 63],
-    "ML_ENABLED": [True, False],
-    "ACTIVE_LIMIT": [0.05, 0.10, 0.20],
-    "VOL_TARGET": [0.10, 0.12, 0.15],
+    "CORE_WEIGHT": [0.40, 0.50, 0.60],
+    "TAC_TOP_K": [3, 4, 5],
+    "EXPOSURE_BAND": [0.05, 0.075, 0.10],
+    "COST_PER_TRADE": [0.0005, 0.0010],
 }
 
 
@@ -147,8 +147,9 @@ def table(res, title):
     for b in res["benchmarks"]:
         print(f"{b['name']:38s} {b['cagr']:7.1%} {b['volatility']:7.1%} {b['sharpe']:7.2f} {b['max_dd']:8.1%}")
     m = res["metrics"]
-    print(f"avg exposure {m['avg_exposure']:.0%} | sector turnover {m['sector_turnover']:.1f}x/yr"
-          f" | ML active {m['ml_active_share']:.0%} of rebalances")
+    print(f"avg exposure {m['avg_exposure']:.0%} (eq {m['avg_equity_exposure']:.0%}, "
+          f"bd {m['avg_bond_exposure']:.0%}, rl {m['avg_real_exposure']:.0%}) | "
+          f"turnover {m['turnover']:.2f}x/yr")
 
 
 def by_name(res, name):
@@ -177,7 +178,7 @@ def main():
             for v in values:
                 r = run(prices, DEV_START, DEV_END, {param: v})
                 a = by_name(r, "Black-Litterman (this model)")
-                b = by_name(r, "Black-Litterman, no overlay")
+                b = by_name(r, "Tactical Dual-Momentum (no core)")
                 cur = " *" if getattr(eng, param) == v else ""
                 print(f"{param + '=' + str(v):28s} "
                       f"{a['sharpe']:6.2f} {a['cagr']:6.1%} {a['max_dd']:7.1%}  "

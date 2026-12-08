@@ -120,9 +120,15 @@ def evaluate(records: pd.DataFrame, engine, initial_capital: float = 10000.0) ->
     px = engine.asset_prices[engine.tickers]
     idx = px.index
     rec_rows = []
+    incompatible_rows = []
     for _, r in records.iterrows():
         d = pd.Timestamp(r["data_date"])
-        w = pd.Series({t: float(r.get(f"w_{t}", 0.0) or 0.0) for t in engine.tickers})
+        w = pd.Series({
+            t: float(r.get(f"w_{t}", 0.0)) if pd.notna(r.get(f"w_{t}", 0.0)) else 0.0
+            for t in engine.tickers
+        })
+        if abs(float(w.sum()) - 1.0) > 1e-3:
+            incompatible_rows.append(str(d.date()))
         rec_rows.append((d, w, float(r.get("invested", 1.0))))
 
     asset_rets = px.pct_change()
@@ -160,8 +166,12 @@ def evaluate(records: pd.DataFrame, engine, initial_capital: float = 10000.0) ->
         # Trading days in the price data after the last record (0 when current).
         "days_since_last_record": int(len(since_last)),
         "model_versions": version_segments(records),
+        "incompatible_rows": incompatible_rows,
     }
     notes = []
+    if incompatible_rows:
+        notes.append(f"{len(incompatible_rows)} recorded row(s) have weights that do not sum to 1.0 "
+                     f"under the current ticker universe (e.g. schema change).")
     if gaps:
         notes.append(f"{payload['missing_trading_days']} trading day(s) have no recorded recommendation "
                      f"({len(gaps)} gap(s)); the last recorded position is assumed held through each gap.")

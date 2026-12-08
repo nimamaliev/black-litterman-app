@@ -29,10 +29,10 @@ def test_scenario_validation(client):
     # Bad target date -> 422
     assert client.post("/recommendation/scenario", json={"views": [], "date": "2020-99-99"}).status_code == 422
     # Bad view start_date -> 422
-    bad_view = {"ticker": "XLK", "value": 0.05, "confidence": 0.5, "start_date": "not-a-date"}
+    bad_view = {"ticker": "SPY", "value": 0.05, "confidence": 0.5, "start_date": "not-a-date"}
     assert client.post("/recommendation/scenario", json={"views": [bad_view]}).status_code == 422
     # Too many views -> 422
-    many = [{"ticker": "XLK", "value": 0.05, "confidence": 0.5}] * (main.MAX_VIEWS + 1)
+    many = [{"ticker": "SPY", "value": 0.05, "confidence": 0.5}] * (main.MAX_VIEWS + 1)
     assert client.post("/recommendation/scenario", json={"views": many}).status_code == 422
     # Valid request -> 200
     resp = client.post("/recommendation/scenario", json={"views": []})

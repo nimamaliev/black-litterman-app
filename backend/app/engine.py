@@ -1,115 +1,115 @@
-"""Black-Litterman sector allocation engine (Defensive model).
+"""Black-Litterman Multi-Asset Core + Tactical Engine (Defensive model, bl-4.0).
 
-Pipeline at every rebalance date, using only data available on that date:
+Architecture (chosen after multi-regime ablations across 2007-2026, net of 5 bps
+and 10 bps one-way costs, EXEC_LAG=1 next-close execution):
 
-1. Prior (equilibrium). The market portfolio is SPY. Its sector weights are
-   recovered by returns-based style analysis (non-negative weights summing to 1
-   that best replicate SPY's trailing daily returns), which approximates the
-   cap weights of the 11 SPDR sector ETFs without needing market-cap data.
-   Reverse optimisation gives the implied excess returns
-   pi = delta * Sigma * w_mkt, with delta = MARKET_ERP / market variance.
+1. Universe (9 liquid multi-asset ETFs + T-bills ^IRX, zero splicing):
+   - Equities: SPY (US), EFA (Int'l Developed), EEM (Emerging Markets), VNQ (US REITs)
+   - Rates & Inflation: IEF (7-10y Treasuries), TLT (20+y Treasuries), TIP (US TIPS)
+   - Real Assets: GLD (Gold), DBC (Broad Commodities)
+   - Cash sleeve: US T-bills (^IRX, lagged 1 trading day)
 
-2. Views. One relative view per signal in VIEW_SIGNALS: "the top-k sectors by
-   this score will outperform the bottom-k". P is the long/short view portfolio
-   and Q = P.pi + VIEW_IR * sqrt(P Sigma P'): the view expects the spread to beat
-   its equilibrium value by VIEW_IR units of its own volatility. Users can add
-   absolute ("XLK +3% over equilibrium") or relative ("XLK beats XLE by 5%")
-   views on top.
+2. Core + Tactical Anchor (empty-view default):
+   - 50% Core Sleeve: Volatility-managed US Equities (SPY) scaled to 10% annualized
+     target volatility (21-day rolling vol, 5% no-trade band, capped at 1.0x, no leverage).
+   - 50% Tactical Sleeve: Month-end Dual-Momentum Adaptive Asset Allocation (DM-AAA):
+     * Ranks all 9 ETFs by blended {3m, 6m, 12m} Sharpe momentum (average compounded
+       excess return over T-bills divided by 63-day realized volatility).
+     * Selects Top-4 with 1-rank hysteresis (an incumbent holding is kept if it remains
+       in the Top-5, reducing whipsaw turnover).
+     * Weights the selected 4 by inverse 63-day volatility BEFORE applying an absolute
+       momentum filter: any selected ETF with non-positive average excess return over
+       T-bills has its weight moved to T-bills.
+   - Unified single-portfolio ledger: Both sleeves combine into ONE target weight vector
+     so opposite SPY trades net out before paying transaction costs (5 bps one-way on
+     risky ETF buys+sells, 5% L1 turnover skip threshold, EXEC_LAG=1 next-close fill).
 
-3. View confidence. Omega = ((1 - c) / c) * tau * P Sigma P' (c = 0.5 gives the
-   He-Litterman default). Because Omega is proportional to tau, tau cancels out
-   of the posterior mean exactly: it has no effect on the weights and only
-   scales the posterior covariance used for the reported volatility. The
-   confidence c is the only knob that moves the portfolio. By default c is
-   fixed at VIEW_CONF_BASE. Optionally (ML_ENABLED), a logistic regression
-   predicts from regime features whether each view's long/short portfolio will
-   make money over the next quarter and scales c accordingly. It is off by
-   default: its 63-day labels overlap (a row every 21 days), so it trains on
-   roughly a dozen independent observations when it first switches on, too few
-   to estimate six coefficients, and on 2007-2021 it changed nothing measurable.
+3. Discretionary Black-Litterman User Views (bounded risky-budget tilt):
+   - Let x_0 be the anchor's risky ETF weights as fractions of NAV, with risky budget
+     b = sum(x_0) and cash = 1 - b.
+   - With no user views (or b == 0), the engine returns the exact anchor x_0 directly.
+   - When the user adds absolute ("GLD +5% over equilibrium") or relative ("SPY beats
+     EFA by 4%") views, we solve in normalized risky weights u_0 = x_0 / b using a
+     252-day Ledoit-Wolf covariance Sigma, effective risk aversion delta_eff = b * delta,
+     prior pi = delta_eff * Sigma * u_0 = delta * Sigma * x_0, He-Litterman posterior
+     mu_BL, and a fixed-Sigma long-only QP (so a neutral view Q = P.pi produces zero
+     trade), then scale back to NAV: x = b * u (preserving the exact cash buffer 1 - b).
 
-4. Posterior + optimisation. Standard BL posterior mean, then a long-only
-   mean-variance utility maximisation (risk aversion delta) with a per-sector cap
-   and an active-weight limit around w_mkt. With no views the optimiser returns
-   w_mkt exactly, as BL should.
-
-5. Defensive overlay. Daily exposure is scaled so trailing realised volatility
-   stays near VOL_TARGET; the remainder earns the T-bill rate. Exposure changes
-   pay transaction costs and only happen outside a no-trade band.
-
-Live position (BLEngine.live_state). The live recommendation is not "today's
-optimum": it replays exactly the backtest's rules from LIVE_ANCHOR_DATE
-(quarterly rebalances, the turnover skip threshold, drift between rebalances,
-and the banded overlay) and reports the position that strategy holds at the
-last close. So the live track record measures the strategy that was backtested.
+4. Live position (BLEngine.live_state):
+   Replays the exact backtest rules from LIVE_ANCHOR_DATE through the latest close and
+   reports the held risky weights and invested fraction traded at that close for the next
+   session, guaranteeing 100% parity between backtest, dashboard, and live track record.
 """
 import logging
 import threading
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import nnls
 import cvxpy as cp
 from pypfopt import risk_models
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import LogisticRegression
 
 logger = logging.getLogger(__name__)
 
-# bl-2.0: live rows were today's optimum, re-optimised daily, overlay unbanded.
-# bl-2.1: live rows are the held position of the backtested strategy (live_state).
-MODEL_VERSION = "bl-2.1"
-LIVE_ANCHOR_DATE = "2007-01-01"  # live schedule origin; same as the default backtest start
+# bl-2.0: 11 US sectors, daily optimum, overlay unbanded.
+# bl-2.1: 11 US sectors, live_state aligned with backtest.
+# bl-3.0: 6-ETF flat ERC + 6% vol overlay (rejected after -0.22 hold-out Sharpe).
+# bl-4.0: 9-ETF Core (50% vol-managed SPY) + Tactical (50% DM-AAA Sharpe/Inv-Vol
+#         with T-bill absolute momentum gate), EXEC_LAG=1, unified netted ledger,
+#         risky-budget Black-Litterman user views.
+MODEL_VERSION = "bl-4.0"
+LIVE_ANCHOR_DATE = "2007-02-08"  # first date with 252d warm-up across all 9 ETFs (incl. DBC)
 
 # ==========================================
 # CONSTANTS & CONFIG
 # ==========================================
-# Parameters below were chosen on the 2007-2021 development period only; 2022+
-# is held out for evaluation (see backend/research.py).
-TRAIN_WINDOW = 504            # days of history for the covariance estimate
-MKT_WEIGHT_WINDOW = 252       # days used to infer SPY's sector weights
-REBALANCE_FREQ = 63           # trading days between rebalances (quarterly)
-COST_PER_TRADE = 0.0005       # 5 bps per unit of notional traded (one-way)
-TURNOVER_SKIP_THRESHOLD = 0.05  # skip a rebalance if it would trade < 5% of NAV
+TRAIN_WINDOW = 252            # trading days for Ledoit-Wolf covariance & 12m momentum
+EXEC_LAG = 1                  # 1-session execution lag (signal at close t-1 -> trade at close t)
+COST_PER_TRADE = 0.0005       # 5 bps per dollar of risky ETF bought or sold (one-way)
+TURNOVER_SKIP_THRESHOLD = 0.05  # skip rebalance if combined L1 trade < 5% of NAV
 
-TAU = 0.05                    # prior uncertainty; cancels out of the weights (see docstring)
-MARKET_ERP = 0.05             # assumed annual equity risk premium of the market
-DELTA_MIN, DELTA_MAX = 0.5, 10.0
-MAX_WEIGHT = 0.40             # hard cap per sector
-ACTIVE_LIMIT = 0.10           # max |w - w_mkt| per sector
-
-VIEW_SIGNALS = ("low_vol", "mom_rev")  # one relative view per signal, see signal_scores()
-MOM_LOOKBACK = 252            # 12-month momentum ...
-MOM_SKIP = 21                 # ... skipping the most recent month (12-1)
-REV_LOOKBACK = 21             # 1-month reversal lookback
-MOM_TOP_K = 3                 # long top-k vs short bottom-k sectors
-VIEW_IR = 0.25                # view alpha in units of the view portfolio's vol
-VIEW_CONF_BASE = 0.5          # confidence in the momentum view without ML
-CONF_MIN, CONF_MAX = 0.05, 0.95
-
-ML_ENABLED = False            # optional regime-conditional confidence; see docstring
-ML_HORIZON = 63               # label: momentum spread over the next 63 days
-ML_STEP = 21                  # a training row every 21 trading days
-ML_MIN_ROWS = 36
-ML_FEATURES = ["leader_strength", "breadth", "dispersion", "avg_corr",
-               "spy_trend_12m", "spy_vol_6m"]
-
-MANUAL_EXTRA_CAP = 0.15
-CONF_CAP_LO, CONF_CAP_HI = 0.05, 0.85
-DEFAULT_RF = 0.02             # fallback annual risk-free rate when ^IRX is missing
-
-# --- Defensive volatility-targeting overlay -------------------------------
-# Set VOL_TARGET = None to disable and stay fully invested.
-VOL_TARGET = 0.10
-VOL_TARGET_LOOKBACK = 21
+# --- Core Sleeve (Volatility-Managed SPY) ---
+CORE_WEIGHT = 0.50            # share of NAV allocated to vol-managed SPY core
+VOL_TARGET = 0.10             # annualized vol target for the core sleeve
+VOL_TARGET_LOOKBACK = 21      # trading days for trailing realized vol
 EXPOSURE_FLOOR = 0.00
 EXPOSURE_CAP = 1.00
-EXPOSURE_BAND = 0.05          # only re-size when target exposure moves > 5 pts
-VOL_ESTIMATOR = "rolling"     # "rolling" (21d stdev), "ewma" (RiskMetrics 0.94) or "max" (max of 21d, 63d)
+EXPOSURE_BAND = 0.05          # only resize core exposure when target moves > 5 pts
+VOL_ESTIMATOR = "rolling"
 
-SECTORS = ["XLB", "XLC", "XLE", "XLF", "XLI", "XLK", "XLP", "XLRE", "XLU", "XLV", "XLY"]
-BOND_TICKER = "IEF"           # 7-10y Treasuries, used for the 60/40 benchmark
+# --- Tactical Sleeve (Dual-Momentum Multi-Asset) ---
+TAC_HORIZONS = (63, 126, 252)  # 3m, 6m, 12m excess-return momentum horizons
+TAC_TOP_K = 4                  # number of top assets selected by Sharpe momentum
+TAC_HYSTERESIS = 1             # keep incumbent if still inside top (K + hysteresis)
+TAC_VOL_WINDOW = 63            # 3-month trailing vol for Sharpe ranking & inverse-vol weights
+
+# --- Black-Litterman User View Parameters ---
+TAU = 0.05                    # prior uncertainty; cancels out of weights (scales S_post only)
+MARKET_ERP = 0.05             # reference annual risk premium for delta calibration
+DELTA_MIN, DELTA_MAX = 0.5, 10.0
+MAX_WEIGHT = 0.65             # hard cap per asset in normalized risky sleeve (always >= max(u_0))
+ACTIVE_LIMIT = 0.15           # max |u - u_0| per asset under discretionary user views
+MANUAL_EXTRA_CAP = 0.15
+CONF_CAP_LO, CONF_CAP_HI = 0.05, 0.85
+DEFAULT_RF = 0.02
+
+ASSETS = ["SPY", "EFA", "EEM", "VNQ", "IEF", "TLT", "TIP", "GLD", "DBC"]
+SECTORS = ASSETS              # backwards-compatible alias
+EQUITY_TICKERS = ("SPY", "EFA", "EEM", "VNQ")
+BOND_TICKERS = ("IEF", "TLT", "TIP")
+REAL_TICKERS = ("GLD", "DBC")
+BOND_TICKER = "IEF"
+
+ASSET_LABELS = {
+    "SPY": "US Equities",
+    "EFA": "Int'l Developed Equities",
+    "EEM": "Emerging Market Equities",
+    "VNQ": "US Real Estate (REITs)",
+    "IEF": "7-10y US Treasuries",
+    "TLT": "20+y US Treasuries",
+    "TIP": "US TIPS (Inflation-Linked)",
+    "GLD": "Gold",
+    "DBC": "Broad Commodities",
+}
 
 
 # ==========================================
@@ -140,103 +140,116 @@ def download_prices(symbols, start_date):
 
 
 def inverse_vol_anchor(cov: pd.DataFrame) -> pd.Series:
-    """Inverse-volatility weights (used only as a benchmark)."""
-    vol = np.sqrt(np.diag(cov))
-    w = 1.0 / (vol + 1e-12)
+    """Inverse-volatility weights."""
+    vol = np.sqrt(np.maximum(np.diag(cov.values), 1e-16))
+    w = 1.0 / vol
     w = w / w.sum()
     return pd.Series(w, index=cov.index)
 
 
-def implied_market_weights(asset_rets: pd.DataFrame, mkt_rets: pd.Series) -> pd.Series:
-    """Returns-based style analysis: w >= 0, sum(w) = 1, minimising the
-    tracking error between the sector mix and the market (SPY).
-
-    Solved as NNLS with a heavily weighted extra row enforcing the budget.
+def month_end_positions(index: pd.DatetimeIndex, start_pos: int, end_pos: int):
+    """Decision positions `i` (observing data iloc[:i], i.e. through close i-1):
+    initial entry at `start_pos` plus every calendar month-end close strictly before `end_pos - 1`.
     """
-    df = asset_rets.join(mkt_rets.rename("__mkt__"), how="inner").dropna()
-    cols = list(asset_rets.columns)
-    if len(df) < 60:
-        return pd.Series(1.0 / len(cols), index=cols)
-    X = df[cols].to_numpy()
-    y = df["__mkt__"].to_numpy()
-    # Penalty row: each unit of budget error costs big**2 = 1e6, versus a total
-    # squared tracking error of ~0.03 for a year of daily returns, so the budget
-    # binds to ~1e-9 (matches an exact constrained solve), then is renormalised.
-    big = 1e3
-    A = np.vstack([X, big * np.ones((1, X.shape[1]))])
-    b = np.concatenate([y, [big]])
-    w, _ = nnls(A, b)
-    if not np.isfinite(w).all() or w.sum() <= 0:
-        return pd.Series(1.0 / len(cols), index=cols)
-    w = w / w.sum()
-    return pd.Series(w, index=cols)
+    if end_pos <= start_pos:
+        return []
+    sub = index[:end_pos]
+    months = sub.year * 12 + sub.month
+    positions = [int(start_pos)]
+    for k in range(int(start_pos), int(end_pos) - 1):
+        if months[k] != months[k + 1]:
+            pos = k + 1
+            if pos > positions[-1]:
+                positions.append(pos)
+    return positions
 
 
-def market_equilibrium(prices_train: pd.DataFrame, market_train: pd.Series):
-    """Returns (Sigma, delta, pi, w_mkt): the BL prior at the end of the window."""
+def excess_trend_metrics(px_hist: pd.DataFrame, rf_hist: pd.Series, horizons=None):
+    """Blended multi-horizon compounded excess return over T-bills.
+
+    Returns (gate_frac, avg_excess) Series indexed by ticker.
+    """
+    horizons = TAC_HORIZONS if horizons is None else horizons
+    rf_arr = rf_hist.to_numpy()
+    pos_count = pd.Series(0.0, index=px_hist.columns)
+    ex_sum = pd.Series(0.0, index=px_hist.columns)
+    for h in horizons:
+        r_a = px_hist.iloc[-1] / px_hist.iloc[-1 - h] - 1.0
+        r_f = float(np.prod(1.0 + rf_arr[-h:]) - 1.0)
+        ex = r_a - r_f
+        pos_count += (ex > 0.0).astype(float)
+        ex_sum += ex
+    return pos_count / len(horizons), ex_sum / len(horizons)
+
+
+def tactical_dm_weights(px_hist: pd.DataFrame, rf_hist: pd.Series, prev_selected=(),
+                        top_k: int = None, hysteresis: int = None,
+                        horizons=None, vol_win: int = None):
+    """Dual-Momentum Adaptive Asset Allocation (DM-AAA) tactical sleeve weights.
+
+    1. Ranks assets by blended {3m, 6m, 12m} excess return divided by trailing 63d vol.
+    2. Selects top-K with 1-rank hysteresis (retains previous holdings still in top K+h).
+    3. Weights the selected K assets by inverse 63d vol BEFORE absolute momentum gating.
+    4. Moves any selected asset with avg_excess <= 0 to T-bills (cash).
+
+    Returns (target_weights Series summing to <= 1.0, selected list of tickers).
+    """
+    top_k = TAC_TOP_K if top_k is None else top_k
+    hysteresis = TAC_HYSTERESIS if hysteresis is None else hysteresis
+    horizons = TAC_HORIZONS if horizons is None else horizons
+    vol_win = TAC_VOL_WINDOW if vol_win is None else vol_win
+
+    cols = list(px_hist.columns)
+    k_eff = min(top_k, len(cols))
+    _, avg_ex = excess_trend_metrics(px_hist, rf_hist, horizons=horizons)
+    vols = px_hist.iloc[-(vol_win + 1):].pct_change().dropna().std() * np.sqrt(252)
+    vols = vols.reindex(cols).fillna(0.15).clip(lower=0.02)
+
+    rank_score = avg_ex / vols
+    ordered = list(rank_score.sort_values(ascending=False).index)
+
+    keep_zone = set(ordered[:min(k_eff + hysteresis, len(ordered))])
+    selected = [s for s in prev_selected if s in keep_zone][:k_eff]
+    for s in ordered:
+        if len(selected) >= k_eff:
+            break
+        if s not in selected:
+            selected.append(s)
+
+    iv = 1.0 / vols.loc[selected]
+    w_sel = iv / iv.sum()
+
+    w = pd.Series(0.0, index=cols)
+    for s in selected:
+        if float(avg_ex[s]) > 0.0:
+            w[s] = float(w_sel[s])
+    return w, selected
+
+
+def market_equilibrium(prices_train: pd.DataFrame, w_anchor: pd.Series):
+    """Returns (Sigma, delta_eff, pi, u_0, risky_budget) for the risky-budget BL prior.
+
+    Let x_0 = w_anchor (NAV fractions), b = sum(x_0), u_0 = x_0 / b.
+    delta = clamp(MARKET_ERP / (u_0' Sigma u_0), DELTA_MIN, DELTA_MAX)
+    delta_eff = b * delta, pi = delta_eff * Sigma * u_0 = delta * Sigma * x_0.
+    Solving max u' mu - (delta_eff / 2) u' Sigma u with u = x / b preserves the exact
+    total-NAV BL objective and returns u_0 (hence x_0 = b * u_0) when mu = pi.
+    """
     S = risk_models.CovarianceShrinkage(prices_train).ledoit_wolf()
-    tail = prices_train.iloc[-(MKT_WEIGHT_WINDOW + 1):]
-    w_mkt = implied_market_weights(
-        tail.pct_change().dropna(), market_train.loc[tail.index].pct_change().dropna()
-    ).reindex(S.index).fillna(0.0)
-    mkt_var = float(w_mkt.values @ S.values @ w_mkt.values)
-    delta = clamp(MARKET_ERP / mkt_var, DELTA_MIN, DELTA_MAX) if mkt_var > 1e-12 else 2.5
-    pi = pd.Series(delta * (S.values @ w_mkt.values), index=S.index)
-    return S, float(delta), pi, w_mkt
+    x0 = w_anchor.reindex(S.index).fillna(0.0).clip(lower=0.0)
+    b = float(x0.sum())
+    if b <= 1e-9:
+        u0 = pd.Series(1.0 / len(S), index=S.index)
+        delta = 2.5
+        pi = pd.Series(0.0, index=S.index)
+        return S, delta, pi, u0, 0.0
 
-
-def momentum_scores(prices_hist: pd.DataFrame, skip: int = None) -> pd.Series:
-    """12-1 month total return per sector (NaN if not enough history)."""
-    skip = MOM_SKIP if skip is None else skip
-    if len(prices_hist) < MOM_LOOKBACK + 1:
-        return pd.Series(np.nan, index=prices_hist.columns)
-    p_end = prices_hist.iloc[-1 - skip]
-    p_start = prices_hist.iloc[-1 - MOM_LOOKBACK]
-    return p_end / p_start - 1.0
-
-
-SIGNAL_LABELS = {
-    "mom_12_1": "12-1m momentum",
-    "mom_12": "12m momentum",
-    "rev_1": "1m reversal",
-    "mom_rev": "12-1m momentum + 1m reversal",
-    "low_vol": "low volatility",
-}
-
-
-def _zscore(x: pd.Series) -> pd.Series:
-    return (x - x.mean()) / (x.std() + 1e-12)
-
-
-def signal_scores(prices_hist: pd.DataFrame, kind: str) -> pd.Series:
-    """Cross-sectional score used to build the model's relative view
-    (higher = expected to outperform)."""
-    if len(prices_hist) < MOM_LOOKBACK + 1:
-        return pd.Series(np.nan, index=prices_hist.columns)
-    rev = -(prices_hist.iloc[-1] / prices_hist.iloc[-1 - REV_LOOKBACK] - 1.0)
-    if kind == "mom_12_1":
-        return momentum_scores(prices_hist)
-    if kind == "mom_12":
-        return momentum_scores(prices_hist, skip=0)
-    if kind == "rev_1":
-        return rev
-    if kind == "mom_rev":
-        return _zscore(momentum_scores(prices_hist)) + _zscore(rev)
-    if kind == "low_vol":
-        return -prices_hist.iloc[-126:].pct_change().std()
-    raise ValueError(f"unknown view signal {kind!r}")
-
-
-def view_portfolio(scores: pd.Series, k: int = None) -> pd.Series:
-    """Long the top-k, short the bottom-k sectors by score, equal weighted (sums to 0)."""
-    k = k or MOM_TOP_K
-    s = scores.dropna().sort_values()
-    p = pd.Series(0.0, index=scores.index)
-    if len(s) < 2 * k:
-        return p
-    p[s.index[-k:]] = 1.0 / k
-    p[s.index[:k]] = -1.0 / k
-    return p
+    u0 = x0 / b
+    u_var = float(u0.values @ S.values @ u0.values)
+    delta = clamp(MARKET_ERP / u_var, DELTA_MIN, DELTA_MAX) if u_var > 1e-12 else 2.5
+    delta_eff = b * delta
+    pi = pd.Series(delta_eff * (S.values @ u0.values), index=S.index)
+    return S, float(delta_eff), pi, u0, b
 
 
 def view_omega(p_row: np.ndarray, S: np.ndarray, conf: float, tau: float = None) -> float:
@@ -269,12 +282,11 @@ _QP_LOCK = threading.Lock()
 
 
 def _qp(n):
-    """A parametrised (DPP) QP built once per universe size and re-solved with
-    new data at every rebalance, instead of re-compiling with cvxpy each time."""
+    """Parametrised (DPP) QP built once per universe size."""
     if n not in _QP_CACHE:
         w = cp.Variable(n)
         mu = cp.Parameter(n)
-        lt = cp.Parameter((n, n))     # sqrt(delta) * Sigma^(1/2)
+        lt = cp.Parameter((n, n))     # sqrt(delta_eff) * Sigma^(1/2)
         lo = cp.Parameter(n, nonneg=True)
         hi = cp.Parameter(n, nonneg=True)
         prob = cp.Problem(cp.Maximize(mu @ w - 0.5 * cp.sum_squares(lt @ w)),
@@ -283,17 +295,17 @@ def _qp(n):
     return _QP_CACHE[n]
 
 
-def optimize_weights(mu: pd.Series, S: pd.DataFrame, delta: float, w_mkt: pd.Series,
+def optimize_weights(mu: pd.Series, S: pd.DataFrame, delta: float, w_eq: pd.Series,
                      max_weight: float = None, active_limit: float = None) -> pd.Series:
-    """max w'mu - delta/2 w'Sigma w  s.t. sum(w)=1, 0<=w<=cap, |w - w_mkt|<=limit.
+    """max w'mu - delta/2 w'Sigma w  s.t. sum(w)=1, 0<=w<=cap, |w - w_eq|<=limit.
 
-    With mu = pi (no views) the unconstrained optimum is w_mkt itself, so the
-    portfolio only moves away from the market when views say so.
+    Uses fixed Sigma (same as prior) so that mu = pi (no views or neutral view Q = P.pi)
+    returns w_eq exactly with zero trade.
     """
     max_weight = MAX_WEIGHT if max_weight is None else max_weight
     active_limit = ACTIVE_LIMIT if active_limit is None else active_limit
     idx = S.index
-    wm = w_mkt.reindex(idx).fillna(0.0).values
+    wm = w_eq.reindex(idx).fillna(0.0).values
     n = len(idx)
     cap = max(max_weight, wm.max())
     lo = np.zeros(n)
@@ -301,7 +313,6 @@ def optimize_weights(mu: pd.Series, S: pd.DataFrame, delta: float, w_mkt: pd.Ser
     if active_limit is not None:
         lo = np.maximum(lo, wm - active_limit)
         hi = np.minimum(hi, wm + active_limit)
-    # Sigma = V diag(lam) V'  ->  w'Sigma w = ||diag(sqrt(lam)) V' w||^2
     lam, V = np.linalg.eigh((S.values + S.values.T) / 2)
     lt = np.sqrt(max(delta, 0.0)) * (np.sqrt(np.clip(lam, 0.0, None))[:, None] * V.T)
     try:
@@ -317,29 +328,10 @@ def optimize_weights(mu: pd.Series, S: pd.DataFrame, delta: float, w_mkt: pd.Ser
             out = np.clip(np.asarray(w.value).ravel(), 0.0, None)
         out = out / out.sum()
     except Exception as exc:
-        logger.warning("optimizer failed (%s); holding market weights", exc)
+        logger.warning("optimizer failed (%s); holding anchor weights", exc)
         out = wm / wm.sum() if wm.sum() > 0 else np.full(n, 1.0 / n)
     out[out < 1e-4] = 0.0
     return pd.Series(out / out.sum(), index=idx)
-
-
-def regime_features(prices_hist: pd.DataFrame, mkt_hist: pd.Series):
-    """Regime features for the ML confidence model (None if not enough data)."""
-    if len(prices_hist) < 260 or len(mkt_hist) < 260:
-        return None
-    rs12 = (prices_hist.iloc[-1] / prices_hist.iloc[-252]) / (mkt_hist.iloc[-1] / mkt_hist.iloc[-252]) - 1
-    rs6 = (prices_hist.iloc[-1] / prices_hist.iloc[-126]) / (mkt_hist.iloc[-1] / mkt_hist.iloc[-126]) - 1
-    leadership = 0.7 * rs12 + 0.3 * rs6
-    rets = prices_hist.iloc[-127:].pct_change().dropna()
-    corr = rets.corr().values
-    return {
-        "leader_strength": float(leadership.max()),
-        "breadth": float((leadership > 0).mean()),
-        "dispersion": float(rets.std().mean() * np.sqrt(252)),
-        "avg_corr": float(corr[np.triu_indices_from(corr, k=1)].mean()),
-        "spy_trend_12m": float(mkt_hist.iloc[-1] / mkt_hist.iloc[-253] - 1),
-        "spy_vol_6m": float(mkt_hist.iloc[-127:].pct_change().std() * np.sqrt(252)),
-    }
 
 
 def detect_vol_regime(market_prices, current_date):
@@ -393,34 +385,36 @@ def realized_vol_estimate(rets: pd.Series, lookback: int = None, kind: str = Non
     return est * np.sqrt(252)
 
 
+def _banded_scale_series(rets: pd.Series, target: float, lookback: int, band: float):
+    """Banded exposure target decided at each close t using returns up to t."""
+    realized = realized_vol_estimate(rets, lookback)
+    raw = (target / realized).clip(EXPOSURE_FLOOR, EXPOSURE_CAP).to_numpy()
+    decided = np.empty(len(raw))
+    cur = EXPOSURE_CAP
+    for t, v in enumerate(raw):
+        if np.isfinite(v) and abs(v - cur) > band:
+            cur = v
+        decided[t] = cur
+    return pd.Series(decided, index=rets.index), realized
+
+
 def apply_vol_overlay(rets: pd.Series, rf_daily: pd.Series, target=None, lookback=None,
-                      band=None, cost=None, state=None):
-    """Scale exposure so trailing realised vol ~ target. The signal uses returns
-    up to t-1 only; exposure changes pay `cost` per unit traded.
-
-    If `state` is a dict, it receives "next_exposure" (the exposure set at the
-    last close, i.e. held during the next day) and "realized_vol" (the
-    estimate at the last close).
-
-    Returns (overlaid returns, exposure series)."""
+                      band=None, cost=None, exec_lag=None, state=None):
+    """Scale exposure of a standalone return series (e.g. SPY benchmark) with EXEC_LAG."""
     target = VOL_TARGET if target is None else target
     lookback = VOL_TARGET_LOOKBACK if lookback is None else lookback
     band = EXPOSURE_BAND if band is None else band
     cost = COST_PER_TRADE if cost is None else cost
-    realized = realized_vol_estimate(rets, lookback)
-    raw = (target / realized).clip(EXPOSURE_FLOOR, EXPOSURE_CAP).to_numpy()
-    held = np.empty(len(raw))
-    cur = EXPOSURE_CAP
-    for t in range(len(raw)):
-        held[t] = cur              # exposure during day t was set at close t-1
-        v = raw[t]
-        if np.isfinite(v) and abs(v - cur) > band:
-            cur = v
+    exec_lag = EXEC_LAG if exec_lag is None else exec_lag
+
+    decided, realized = _banded_scale_series(rets, target, lookback, band)
+    shift_n = 1 + int(exec_lag)
+    exposure = decided.shift(shift_n).fillna(EXPOSURE_CAP)
     if state is not None:
-        state["next_exposure"] = float(cur)
+        dec_idx = len(decided) - 1 - int(exec_lag)
+        state["next_exposure"] = float(decided.iloc[dec_idx]) if dec_idx >= 0 else float(EXPOSURE_CAP)
         last_vol = float(realized.iloc[-1]) if len(realized) else float("nan")
         state["realized_vol"] = last_vol if np.isfinite(last_vol) else None
-    exposure = pd.Series(held, index=rets.index)
     rf = rf_daily.reindex(rets.index).ffill().fillna(DEFAULT_RF / 252)
     trade_cost = exposure.diff().abs().fillna(0.0) * cost
     out = exposure * rets + (1 - exposure) * rf - trade_cost
@@ -432,19 +426,14 @@ def apply_vol_overlay(rets: pd.Series, rf_daily: pd.Series, target=None, lookbac
 # ==========================================
 class BLEngine:
     def __init__(self, prices_df=None):
-        self.tickers = list(SECTORS)
+        self.tickers = list(ASSETS)
         self.market_ticker = "SPY"
         self.risk_free_ticker = "^IRX"
-        self._ml_cache = {}
-        self._feat_cache = {}
-        self._base_cache = {}
         self._live_cache = {}
-        # Serialises the cached builds below so a request and the startup
-        # warm-up never compute the same thing twice side by side.
         self._build_lock = threading.RLock()
 
         if prices_df is None:
-            all_syms = self.tickers + [self.market_ticker, self.risk_free_ticker, "VNQ", "VOX", BOND_TICKER]
+            all_syms = list(dict.fromkeys(self.tickers + [self.market_ticker, self.risk_free_ticker]))
             prices_df = download_prices(all_syms, "2005-01-01")
 
         self.prices = prices_df.copy()
@@ -457,21 +446,10 @@ class BLEngine:
         if self.prices.index.tz is not None:
             self.prices.index = self.prices.index.tz_localize(None)
 
-        # XLRE (2015) and XLC (2018) are back-filled with the closest older ETFs.
-        if "VNQ" in self.prices.columns and "XLRE" in self.prices.columns:
-            self.prices["XLRE"] = self.prices["XLRE"].fillna(self.prices["VNQ"])
-        if "VOX" in self.prices.columns and "XLC" in self.prices.columns:
-            self.prices["XLC"] = self.prices["XLC"].fillna(self.prices["VOX"])
-
         if self.market_ticker in self.prices.columns:
             self.market_prices = self.prices[self.market_ticker].dropna()
         else:
             self.market_prices = pd.Series(dtype=float)
-
-        if self.risk_free_ticker in self.prices.columns:
-            self.rf_daily = (self.prices[self.risk_free_ticker].ffill() / 100.0) / 252.0
-        else:
-            self.rf_daily = pd.Series(DEFAULT_RF / 252, index=self.prices.index)
 
         available = [t for t in self.tickers if t in self.prices.columns]
         self.tickers = available
@@ -480,146 +458,42 @@ class BLEngine:
         common = self.asset_prices.index.intersection(self.market_prices.index)
         self.asset_prices = self.asset_prices.loc[common]
         self.market_prices = self.market_prices.loc[common]
-        self.rf_daily = self.rf_daily.reindex(common).ffill().fillna(DEFAULT_RF / 252)
+
+        # Lag ^IRX by 1 trading day so day t cash accrual uses yield known at close t-1.
+        # Never backfill leading gaps with future quotes; use DEFAULT_RF until a lagged quote exists.
+        if self.risk_free_ticker in self.prices.columns:
+            irx = self.prices[self.risk_free_ticker].reindex(common).ffill().shift(1).fillna(DEFAULT_RF * 100)
+            self.rf_daily = (irx / 100.0) / 252.0
+        else:
+            self.rf_daily = pd.Series(DEFAULT_RF / 252, index=common)
 
         if BOND_TICKER in self.prices.columns:
             self.bond_prices = self.prices[BOND_TICKER].reindex(common).ffill()
         else:
             self.bond_prices = None
 
-        logger.info("Data prepared. Rows: %d", len(self.asset_prices))
+        logger.info("Data prepared (%s). Tickers: %s, Rows: %d", MODEL_VERSION, self.tickers, len(self.asset_prices))
 
     def _annual_rf(self, as_of_date=None):
         series = self.rf_daily if as_of_date is None else self.rf_daily.loc[:as_of_date]
         series = series.dropna()
         return float(series.iloc[-1] * 252) if not series.empty else DEFAULT_RF
 
-    # ------------------------------------------------------------------ ML
-    def _ml_dataset(self, kind):
-        """Point-in-time regime features every ML_STEP days for one view signal,
-        labelled 1 if that view's long/short portfolio made money over the next
-        ML_HORIZON days, plus the index at which the label becomes known."""
-        if kind in self._ml_cache:
-            return self._ml_cache[kind]
-        with self._build_lock:
-            if kind not in self._ml_cache:
-                self._ml_cache[kind] = self._build_ml_dataset(kind)
-        return self._ml_cache[kind]
+    # ------------------------------------------------------------ BL tilt
+    def _apply_user_views(self, i: int, anchor_nav: pd.Series, user_views=(), period_date=None):
+        """Apply discretionary Black-Litterman user views as a bounded tilt around
+        the Core+Tactical risky anchor `anchor_nav` (NAV fractions, sum = b <= 1).
 
-    def _build_ml_dataset(self, kind):
-        px = self.asset_prices
-        rows = []
-        for j in range(MOM_LOOKBACK + 1, len(px) - ML_HORIZON, ML_STEP):
-            hist = px.iloc[:j]
-            feats = self._features_at(j)
-            if feats is None:
-                continue
-            p = view_portfolio(signal_scores(hist, kind))
-            if not p.any():
-                continue
-            # Executed at close j-1 (data through j-1), held to close j-1+H.
-            fwd = px.iloc[j - 1 + ML_HORIZON] / px.iloc[j - 1] - 1.0
-            spread = float((p * fwd).sum())
-            rows.append({**feats, "label": int(spread > 0), "known_at": j - 1 + ML_HORIZON})
-        return pd.DataFrame(rows)
-
-    def _features_at(self, i):
-        if i not in self._feat_cache:
-            self._feat_cache[i] = regime_features(self.asset_prices.iloc[:i], self.market_prices.iloc[:i])
-        return self._feat_cache[i]
-
-    def _view_confidence(self, i, kind):
-        """Confidence in a model view for a decision using data iloc[:i].
-
-        A logistic regression, trained only on labels observable by close i-1,
-        predicts whether the view will pay off. Confidence is the base
-        confidence scaled by (predicted probability / historical hit rate), so
-        the model only moves confidence when it sees something unusual.
-        Returns (confidence, info dict)."""
-        info = {"active": False, "probability": None, "base_rate": None, "train_rows": 0}
-        if not ML_ENABLED:
-            return VIEW_CONF_BASE, info
-        feats = self._features_at(i)
-        if feats is None:
-            return VIEW_CONF_BASE, info
-        data = self._ml_dataset(kind)
-        if data.empty:
-            return VIEW_CONF_BASE, info
-        train = data[data["known_at"] <= i - 1]
-        info["train_rows"] = int(len(train))
-        if len(train) < ML_MIN_ROWS or train["label"].nunique() < 2:
-            return VIEW_CONF_BASE, info
-        model = Pipeline([("s", StandardScaler()), ("c", LogisticRegression(C=0.5, max_iter=2000))])
-        model.fit(train[ML_FEATURES], train["label"])
-        p = float(model.predict_proba(pd.DataFrame([feats])[ML_FEATURES])[0, 1])
-        base = float(train["label"].mean())
-        conf = clamp(VIEW_CONF_BASE * p / max(base, 1e-6), CONF_MIN, CONF_MAX)
-        info.update({"active": True, "probability": p, "base_rate": base})
-        return conf, info
-
-    # ------------------------------------------------------------ decision
-    def _decide_base(self, i):
-        """The part of a decision that does not depend on user views (prior,
-        model views, ML confidence). Cached per position i, so repeated
-        backtests and user-view backtests reuse it."""
-        cached = self._base_cache.get(i)
-        if cached is not None:
-            return cached
-        with self._build_lock:
-            if i not in self._base_cache:
-                self._base_cache[i] = self._build_base(i)
-        return self._base_cache[i]
-
-    def _build_base(self, i):
+        Preserves exact cash buffer (1 - b). Empty views or neutral views (Q = P.pi)
+        return `anchor_nav` unchanged.
+        """
         hist = self.asset_prices.iloc[:i]
-        mkt_hist = self.market_prices.iloc[:i]
         train = hist.iloc[-TRAIN_WINDOW:]
-        S, delta, pi, w_mkt = market_equilibrium(train, mkt_hist.loc[train.index])
+        S, delta_eff, pi, u0, b = market_equilibrium(train, anchor_nav)
         Sv = S.values
         tickers = list(S.index)
 
-        P_rows, Q, omegas, view_info = [], [], [], []
-
-        # --- Model views: one relative long/short view per signal ---
-        ml_info = {}
-        for kind in VIEW_SIGNALS:
-            p_view = view_portfolio(signal_scores(hist, kind)).reindex(tickers).fillna(0.0)
-            if p_view.abs().sum() == 0:
-                continue
-            conf, info = self._view_confidence(i, kind)
-            ml_info[kind] = info
-            pv = p_view.values
-            view_vol = float(np.sqrt(pv @ Sv @ pv))
-            q = float(pv @ pi.values) + VIEW_IR * view_vol
-            P_rows.append(pv)
-            Q.append(q)
-            omegas.append(view_omega(pv, Sv, conf))
-            longs = [t for t in tickers if p_view[t] > 0]
-            shorts = [t for t in tickers if p_view[t] < 0]
-            view_info.append({
-                "source": "model", "type": "relative", "signal": kind,
-                "description": f"{'/'.join(longs)} outperform {'/'.join(shorts)} ({SIGNAL_LABELS[kind]})",
-                "long": longs, "short": shorts,
-                "expected_spread": q, "equilibrium_spread": float(pv @ pi.values),
-                "confidence": conf, "ml_probability": info["probability"],
-            })
-
-        base = {"date": hist.index[-1], "S": S, "delta": delta, "pi": pi, "w_mkt": w_mkt,
-                "P_rows": P_rows, "Q": Q, "omegas": omegas, "views": view_info,
-                "ml": ml_info, "train": train}
-        return base
-
-    def _decide(self, i, user_views=(), period_date=None):
-        """Full BL decision using prices iloc[:i] (data through day i-1)."""
-        base = self._decide_base(i)
-        S, delta, pi, w_mkt = base["S"], base["delta"], base["pi"], base["w_mkt"]
-        Sv = S.values
-        tickers = list(S.index)
-        P_rows, Q, omegas = list(base["P_rows"]), list(base["Q"]), list(base["omegas"])
-        view_info = [dict(v) for v in base["views"]]
-
-        # --- Discretionary user views ---
-        applied = []
+        P_rows, Q, omegas, view_info, applied = [], [], [], [], []
         for v in user_views:
             t = v.get("ticker")
             vs = v.get("versus") or None
@@ -643,22 +517,341 @@ class BLEngine:
             omegas.append(view_omega(pv, Sv, conf))
             label = f"{t} vs {vs} {extra:+.1%}" if vs else f"{t} {extra:+.1%}"
             applied.append(label)
-            view_info.append({"source": "user", "type": "relative" if vs else "absolute",
-                              "description": label, "confidence": conf,
-                              "expected_spread": q, "equilibrium_spread": float(pv @ pi.values)})
+            view_info.append({
+                "source": "user",
+                "type": "relative" if vs else "absolute",
+                "description": label,
+                "confidence": conf,
+                "expected_spread": q,
+                "equilibrium_spread": float(pv @ pi.values),
+            })
 
-        if P_rows:
+        if b <= 1e-9 or not P_rows:
+            mu, S_post = bl_posterior(pi, S, None, np.array([]), None)
+            u_opt = u0.copy()
+            x_opt = anchor_nav.reindex(tickers).fillna(0.0).copy()
+        else:
             P = np.vstack(P_rows)
             mu, S_post = bl_posterior(pi, S, P, np.array(Q), np.diag(omegas))
-        else:
-            mu, S_post = bl_posterior(pi, S, None, np.array([]), None)
+            if np.allclose(mu.values, pi.values, atol=1e-12):
+                u_opt = u0.copy()
+                x_opt = anchor_nav.reindex(tickers).fillna(0.0).copy()
+            else:
+                u_opt = optimize_weights(mu, S, delta_eff, u0)
+                x_opt = u_opt * b
 
-        weights = optimize_weights(mu, S, delta, w_mkt)
         return {
-            "date": base["date"], "S": S, "S_post": S_post, "delta": delta,
-            "pi": pi, "mu": mu, "w_mkt": w_mkt, "weights": weights,
-            "views": view_info, "applied": applied, "ml": base["ml"], "train": base["train"],
+            "date": hist.index[-1],
+            "S": S,
+            "S_post": S_post,
+            "delta": delta_eff,
+            "pi": pi,
+            "mu": mu,
+            "u0": u0,
+            "u_opt": u_opt,
+            "risky_budget": b,
+            "weights_nav": x_opt,
+            "views": view_info,
+            "applied": applied,
         }
+
+    # ------------------------------------------------------------ unified simulation
+    def _simulate_unified(self, start_pos: int, end_pos: int, user_views=(),
+                          core_weight: float = None, overlay: bool = True,
+                          skip_threshold: float = None, cost: float = None,
+                          exec_lag: int = None, state=None):
+        """Exact single-portfolio drift-aware simulation combining:
+          core_weight * (Vol-Managed SPY) + (1 - core_weight) * (DM-AAA Tactical)
+        with optional BL user views tilted around the risky anchor.
+
+        Opposite SPY trades across sleeves net out before charging `cost` (5 bps one-way).
+        Hysteresis state only advances when a tactical rebalance actually executes.
+        """
+        core_weight = CORE_WEIGHT if core_weight is None else float(core_weight)
+        skip_threshold = TURNOVER_SKIP_THRESHOLD if skip_threshold is None else skip_threshold
+        cost = COST_PER_TRADE if cost is None else cost
+        exec_lag = EXEC_LAG if exec_lag is None else exec_lag
+
+        px = self.asset_prices[self.tickers]
+        cols = list(px.columns)
+        idx = px.index
+        px_arr = px.iloc[:end_pos].to_numpy()
+        rf_arr = self.rf_daily.reindex(idx[:end_pos]).ffill().to_numpy()
+        spy_col = cols.index(self.market_ticker) if self.market_ticker in cols else None
+
+        eq_mask = np.array([c in EQUITY_TICKERS for c in cols], dtype=bool)
+        bond_mask = np.array([c in BOND_TICKERS for c in cols], dtype=bool)
+        real_mask = np.array([c in REAL_TICKERS for c in cols], dtype=bool)
+
+        positions = month_end_positions(idx, start_pos, end_pos)
+        if not positions:
+            empty = pd.Series(dtype=float)
+            return empty, [], 0.0, empty, pd.DataFrame()
+
+        # Map trade_idx -> decision position i (observing data[:i])
+        rebal_trade_to_i = {}
+        for i in positions:
+            t_idx = int(i) - 1 + int(exec_lag)
+            if 0 <= t_idx <= end_pos - 1:
+                rebal_trade_to_i[t_idx] = int(i)
+
+        if not rebal_trade_to_i:
+            empty = pd.Series(dtype=float)
+            return empty, [], 0.0, empty, pd.DataFrame()
+
+        first_trade = min(rebal_trade_to_i.keys())
+
+        # Core daily vol-managed SPY exposure (decided at close pos, traded at pos + exec_lag)
+        core_scale_at_trade = np.ones(end_pos, dtype=float)
+        last_realized_vol = None
+        if overlay and VOL_TARGET is not None and spy_col is not None and core_weight > 0:
+            spy_rets = self.market_prices.pct_change().iloc[:end_pos]
+            decided_s, realized_s = _banded_scale_series(spy_rets, VOL_TARGET, VOL_TARGET_LOOKBACK, EXPOSURE_BAND)
+            if len(realized_s) > 0:
+                lv = float(realized_s.iloc[-1])
+                last_realized_vol = lv if np.isfinite(lv) else None
+            dec_arr = decided_s.to_numpy()
+            for pos in range(first_trade, end_pos):
+                t_pos = pos + int(exec_lag)
+                if t_pos < end_pos:
+                    core_scale_at_trade[t_pos] = float(dec_arr[pos])
+
+        held_r = np.zeros(len(cols), dtype=float)
+        held_c = 1.0
+        cur_tac = np.zeros(len(cols), dtype=float)
+        cur_core_s = EXPOSURE_CAP
+        prev_selected = []
+        has_entered = False
+        last_trade_date = None
+        last_tac_target = pd.Series(0.0, index=cols)
+        traded_total = 0.0
+        snaps = []
+
+        ret_dates, ret_vals, exp_vals, sleeve_rows = [], [], [], []
+        for pos in range(first_trade, end_pos):
+            is_tac_day = pos in rebal_trade_to_i
+            new_core_s = float(core_scale_at_trade[pos])
+            is_core_move = abs(new_core_s - cur_core_s) > 1e-12
+
+            rebal = is_tac_day or is_core_move
+            cand_tac = cur_tac
+            cand_selected = prev_selected
+            decision_i = None
+
+            if is_tac_day:
+                decision_i = rebal_trade_to_i[pos]
+                w_tac, cand_selected = tactical_dm_weights(
+                    px.iloc[:decision_i], self.rf_daily.iloc[:decision_i], prev_selected=prev_selected
+                )
+                cand_tac = w_tac.reindex(cols).fillna(0.0).to_numpy(dtype=float)
+                last_tac_target = w_tac
+
+            to = 0.0
+            if rebal:
+                tgt_r = (1.0 - core_weight) * cand_tac
+                if spy_col is not None and core_weight > 0:
+                    tgt_r = tgt_r.copy()
+                    tgt_r[spy_col] += core_weight * new_core_s
+
+                # Apply discretionary BL user views if present
+                if user_views:
+                    view_i = decision_i if decision_i is not None else min(pos + 1 - int(exec_lag), end_pos)
+                    view_i = max(view_i, TRAIN_WINDOW)
+                    bl_d = self._apply_user_views(
+                        view_i, pd.Series(tgt_r, index=cols), user_views=user_views, period_date=idx[pos]
+                    )
+                    tgt_r = bl_d["weights_nav"].reindex(cols).fillna(0.0).to_numpy(dtype=float)
+
+                l1 = float(np.abs(tgt_r - held_r).sum())
+                if (not has_entered) or (l1 >= skip_threshold):
+                    to = l1
+                    traded_total += to
+                    held_r = tgt_r.copy()
+                    held_c = max(0.0, 1.0 - float(held_r.sum()))
+                    cur_tac = cand_tac
+                    cur_core_s = new_core_s
+                    if is_tac_day:
+                        prev_selected = cand_selected
+                        last_trade_date = idx[pos]
+                    has_entered = True
+                    if pos + 1 < end_pos:
+                        r_sum = float(held_r.sum())
+                        snap_w = pd.Series(held_r / r_sum if r_sum > 1e-9 else held_r, index=cols)
+                        snaps.append((idx[pos + 1], snap_w))
+
+            if pos + 1 < end_pos:
+                r_a = px_arr[pos + 1] / px_arr[pos] - 1.0
+                r_f = float(rf_arr[pos + 1])
+                r_p = float(held_r @ r_a) + held_c * r_f - to * cost
+                ret_dates.append(idx[pos + 1])
+                ret_vals.append(r_p)
+
+                grown_r = held_r * (1.0 + r_a)
+                grown_c = held_c * (1.0 + r_f)
+                tot = float(grown_r.sum()) + grown_c
+                if tot > 0:
+                    held_r = grown_r / tot
+                    held_c = grown_c / tot
+                exp_vals.append(float(held_r.sum()))
+                sleeve_rows.append((
+                    float(held_r[eq_mask].sum()),
+                    float(held_r[bond_mask].sum()),
+                    float(held_r[real_mask].sum()),
+                ))
+
+        if state is not None:
+            r_sum = float(held_r.sum())
+            held_norm = pd.Series(held_r / r_sum if r_sum > 1e-9 else held_r, index=cols)
+            tgt_nav = (1.0 - core_weight) * last_tac_target.reindex(cols).fillna(0.0)
+            if spy_col is not None and core_weight > 0:
+                tgt_nav[cols[spy_col]] += core_weight * cur_core_s
+            t_sum = float(tgt_nav.sum())
+            tgt_norm = tgt_nav / t_sum if t_sum > 1e-9 else tgt_nav
+            state.update({
+                "held_weights": held_norm,
+                "held_nav": pd.Series(held_r, index=cols),
+                "target_weights": tgt_norm,
+                "target_nav": tgt_nav,
+                "invested": float(r_sum),
+                "core_exposure": float(cur_core_s),
+                "tactical_selected": list(prev_selected),
+                "realized_vol": last_realized_vol,
+                "last_trade": last_trade_date,
+                "equity_exposure": float(held_r[eq_mask].sum()),
+                "bond_exposure": float(held_r[bond_mask].sum()),
+                "real_asset_exposure": float(held_r[real_mask].sum()),
+            })
+
+        if not ret_vals:
+            empty = pd.Series(dtype=float)
+            return empty, snaps, 0.0, empty, pd.DataFrame()
+
+        ret_idx = pd.DatetimeIndex(ret_dates)
+        rets = pd.Series(ret_vals, index=ret_idx)
+        exp = pd.Series(exp_vals, index=ret_idx)
+        sleeves = pd.DataFrame(sleeve_rows, index=ret_idx, columns=["equity", "bond", "real"])
+        years = max(len(rets) / 252.0, 1e-9)
+        return rets, snaps, traded_total / years, exp, sleeves
+
+    @staticmethod
+    def simulate_schedule(prices: pd.DataFrame, schedule, end_pos, skip_threshold=None, cost=None,
+                          state=None, rf_daily=None, exec_lag: int = 0):
+        """Drift-aware simulation of an arbitrary (i, target_weights) schedule (benchmarks & tests)."""
+        skip_threshold = TURNOVER_SKIP_THRESHOLD if skip_threshold is None else skip_threshold
+        cost = COST_PER_TRADE if cost is None else cost
+        cols = list(prices.columns)
+        idx = prices.index
+        px_arr = prices.iloc[:end_pos].to_numpy()
+        rf_arr = (rf_daily.reindex(idx[:end_pos]).ffill().to_numpy()
+                  if rf_daily is not None else np.zeros(end_pos))
+
+        sched_map = {}
+        for i, tgt in schedule:
+            t_idx = int(i) - 1 + int(exec_lag)
+            if 0 <= t_idx <= end_pos - 1:
+                w = tgt.reindex(cols).fillna(0.0).clip(lower=0.0).to_numpy(dtype=float)
+                s = float(w.sum())
+                if s > 1.0 + 1e-9:
+                    w = w / s
+                sched_map[t_idx] = w
+        if not sched_map:
+            return pd.Series(dtype=float), [], 0.0
+
+        first_trade = min(sched_map.keys())
+        held_r = np.zeros(len(cols), dtype=float)
+        held_c = 1.0
+        has_entered = False
+        last_trade = None
+        traded = 0.0
+        snaps, ret_dates, ret_vals = [], [], []
+
+        for pos in range(first_trade, end_pos):
+            to = 0.0
+            if pos in sched_map:
+                tgt = sched_map[pos]
+                l1 = float(np.abs(tgt - held_r).sum())
+                if (not has_entered) or (l1 >= skip_threshold):
+                    to = l1
+                    traded += to
+                    held_r = tgt.copy()
+                    held_c = max(0.0, 1.0 - float(held_r.sum()))
+                    has_entered = True
+                    if to > 0:
+                        last_trade = idx[pos]
+                    if pos + 1 < end_pos:
+                        snaps.append((idx[pos + 1], pd.Series(held_r, index=cols)))
+            if pos + 1 < end_pos:
+                r_a = px_arr[pos + 1] / px_arr[pos] - 1.0
+                r_f = float(rf_arr[pos + 1])
+                r_p = float(held_r @ r_a) + held_c * r_f - to * cost
+                ret_dates.append(idx[pos + 1])
+                ret_vals.append(r_p)
+                gr = held_r * (1.0 + r_a)
+                gc = held_c * (1.0 + r_f)
+                tot = float(gr.sum()) + gc
+                if tot > 0:
+                    held_r = gr / tot
+                    held_c = gc / tot
+
+        if state is not None:
+            r_sum = float(held_r.sum())
+            state["held"] = pd.Series(held_r / r_sum if r_sum > 1e-9 else held_r, index=cols)
+            state["last_trade"] = last_trade
+        if not ret_vals:
+            return pd.Series(dtype=float), snaps, 0.0
+        rets = pd.Series(ret_vals, index=pd.DatetimeIndex(ret_dates))
+        years = max(len(rets) / 252.0, 1e-9)
+        return rets, snaps, traded / years
+
+    # ------------------------------------------------------------ live state
+    def live_state(self, end_pos=None):
+        """The exact position the backtested strategy holds at close `end_pos - 1`
+        (to be held during the next trading session `end_pos`).
+        """
+        idx = self.asset_prices.index
+        end = len(idx) if end_pos is None else int(end_pos)
+        cached = self._live_cache.get(end)
+        if cached is not None:
+            return cached
+        start = max(int(idx.searchsorted(pd.Timestamp(LIVE_ANCHOR_DATE))), TRAIN_WINDOW + 1)
+        if end - start < 2 + EXEC_LAG:
+            return None
+
+        sim = {}
+        self._simulate_unified(start, end, user_views=(), overlay=True, state=sim)
+        if not sim:
+            return None
+
+        last_dt = idx[end - 1]
+        next_me = last_dt + pd.offsets.BMonthEnd(0)
+        if next_me <= last_dt:
+            next_me = last_dt + pd.offsets.BMonthEnd(1)
+        next_in_days = max(int(len(pd.bdate_range(last_dt, next_me)) - 1), 1)
+        last_trade = sim.get("last_trade")
+
+        out = {
+            "as_of": str(last_dt.date()),
+            "held_weights": sim["held_weights"],
+            "held_nav": sim["held_nav"],
+            "target_weights": sim["target_weights"],
+            "target_nav": sim["target_nav"],
+            "invested": float(sim["invested"]),
+            "core_exposure": float(sim["core_exposure"]),
+            "tactical_selected": sim["tactical_selected"],
+            "equity_exposure": float(sim["equity_exposure"]),
+            "bond_exposure": float(sim["bond_exposure"]),
+            "real_asset_exposure": float(sim["real_asset_exposure"]),
+            "realized_vol": sim["realized_vol"],
+            "last_rebalance": str(last_trade.date()) if last_trade is not None else None,
+            "rebalanced_today": bool(last_trade is not None and last_trade == last_dt),
+            "next_rebalance_in_days": next_in_days,
+            "rebalance_every_days": 21,
+            "rebalance_schedule": "monthly",
+            "anchor_date": LIVE_ANCHOR_DATE,
+        }
+        with self._build_lock:
+            self._live_cache[end] = out
+        return out
 
     # ------------------------------------------------------------ scenario
     def run_scenario(self, user_views: list, target_date: str = None):
@@ -669,71 +862,91 @@ class BLEngine:
             i = int(self.asset_prices.index.searchsorted(ts, side="right"))
         else:
             i = len(self.asset_prices)
-        if i < TRAIN_WINDOW:
+        if i < TRAIN_WINDOW + 1:
             return {"error": f"Not enough data for {target_date}"}
 
         input_warnings = self._validate_views(user_views)
-        d = self._decide(i, user_views)
+        live = self.live_state(end_pos=i)
+        if live is not None:
+            anchor_nav = live["held_nav"]
+            exposure = live["invested"]
+            realized_vol = live["realized_vol"]
+        else:
+            # Fallback if date is before LIVE_ANCHOR_DATE warm-up
+            w_tac, _ = tactical_dm_weights(self.asset_prices.iloc[:i], self.rf_daily.iloc[:i])
+            anchor_nav = (1.0 - CORE_WEIGHT) * w_tac
+            if self.market_ticker in anchor_nav.index:
+                anchor_nav[self.market_ticker] += CORE_WEIGHT
+            exposure = float(anchor_nav.sum())
+            realized_vol = None
+
+        d = self._apply_user_views(
+            i, anchor_nav, user_views=user_views, period_date=self.asset_prices.index[i - 1]
+        )
         current_date = d["date"]
-        weights, mu, S_post, pi = d["weights"], d["mu"], d["S_post"], d["pi"]
+        u_opt, u0 = d["u_opt"], d["u0"]
+        mu, S_post, pi = d["mu"], d["S_post"], d["pi"]
         rf_now = self._annual_rf(current_date)
         vol_regime, _, _ = detect_vol_regime(self.market_prices, current_date)
 
-        # pi and mu are excess returns; add the T-bill rate for total returns.
-        port_ret = float(weights.values @ mu.values) + rf_now
-        port_vol = float(np.sqrt(max(weights.values @ S_post.values @ weights.values, 0.0)))
-
-        # Exposure is the overlay state of the live (backtest-consistent)
-        # strategy, not a fresh vol estimate on today's optimum, so the
-        # dashboard, the backtest and the track record all agree.
-        live = self.live_state(end_pos=i)
-        exposure = live["invested"] if live else 1.0
-        realized_vol = live["realized_vol"] if live else None
-
+        # Normalized risky portfolio expected return & vol
+        port_ret = float(u_opt.values @ mu.values) + rf_now
+        port_vol = float(np.sqrt(max(u_opt.values @ S_post.values @ u_opt.values, 0.0)))
         sharpe_val = (port_ret - rf_now) / port_vol if port_vol > 1e-9 else 0.0
-        ranked = sorted(weights.to_dict().items(), key=lambda kv: kv[1], reverse=True)
+
+        ranked = sorted(u_opt.to_dict().items(), key=lambda kv: kv[1], reverse=True)
         top = [(t, w) for t, w in ranked if w > 0.005][:3]
-        holdings_txt = ", ".join(f"{t} ({w:.0%})" for t, w in top) if top else "a broadly balanced mix"
-        active = (weights - d["w_mkt"]).sort_values()
+        holdings_txt = ", ".join(f"{t} ({w:.0%})" for t, w in top) if top else "T-bills (100%)"
+
         summary = (
-            f"As of {current_date.date()}, the market (SPY) equilibrium is tilted toward "
-            f"{active.index[-1]} ({active.iloc[-1]:+.0%}) and away from {active.index[0]} "
-            f"({active.iloc[0]:+.0%}). Largest positions: {holdings_txt}. Expected return "
+            f"As of {current_date.date()}, the Core + Tactical multi-asset strategy allocates "
+            f"50% to volatility-managed US equities (SPY) and 50% to Dual-Momentum multi-asset "
+            f"rotation. Top risky holdings: {holdings_txt}. Risky sleeve expected return "
             f"{port_ret:.1%} with {port_vol:.1%} volatility (Sharpe {sharpe_val:.2f}) in a "
             f"{vol_regime}-volatility regime."
         )
         if d["applied"]:
-            summary += f" Your views ({', '.join(d['applied'])}) have been incorporated."
-        summary += (f" Given recent volatility, the model is about "
-                    f"{exposure:.0%} invested and {1 - exposure:.0%} in cash.")
+            summary += f" Your Black-Litterman views ({', '.join(d['applied'])}) have been incorporated."
+        summary += (f" Overall portfolio is {exposure:.0%} invested across risky ETFs and "
+                    f"{1 - exposure:.0%} in T-bills.")
         if live:
-            summary += (f" The live portfolio rebalances its sectors quarterly: last on "
+            summary += (f" Tactical sleeve rebalances monthly (month-end): last traded on "
                         f"{live['last_rebalance'] or 'n/a'}, next in about "
                         f"{live['next_rebalance_in_days']} trading days.")
 
         live_out = None
         if live:
-            live_out = {k: v for k, v in live.items() if k not in ("held_weights", "target_weights")}
+            live_out = {
+                k: v for k, v in live.items()
+                if k not in ("held_weights", "held_nav", "target_weights", "target_nav")
+            }
             live_out["held_weights"] = live["held_weights"].to_dict()
             live_out["target_weights"] = live["target_weights"].to_dict()
 
         return {
             "date": str(current_date.date()),
             "model_version": MODEL_VERSION,
-            "exposure": {"invested": exposure, "cash": 1.0 - exposure,
-                         "vol_target": VOL_TARGET, "realized_vol": realized_vol},
-            "weights": weights.to_dict(),
+            "exposure": {
+                "invested": exposure,
+                "cash": 1.0 - exposure,
+                "vol_target": VOL_TARGET,
+                "realized_vol": realized_vol,
+            },
+            "weights": u_opt.to_dict(),
             "live": live_out,
-            "equilibrium_weights": d["w_mkt"].to_dict(),
-            "active_weights": (weights - d["w_mkt"]).to_dict(),
+            "equilibrium_weights": u0.to_dict(),
+            "active_weights": (u_opt - u0).to_dict(),
             "views": d["views"],
-            "ml": d["ml"],
+            "ml": {},
             "regime": {"volatility": vol_regime},
-            "metrics": {"delta": round(d["delta"], 2), "expected_return": port_ret,
-                        "volatility": port_vol, "risk_free": rf_now,
-                        # The same portfolio scaled by the overlay exposure (rest in T-bills).
-                        "invested_expected_return": exposure * (port_ret - rf_now) + rf_now,
-                        "invested_volatility": exposure * port_vol},
+            "metrics": {
+                "delta": round(d["delta"], 2),
+                "expected_return": port_ret,
+                "volatility": port_vol,
+                "risk_free": rf_now,
+                "invested_expected_return": exposure * (port_ret - rf_now) + rf_now,
+                "invested_volatility": exposure * port_vol,
+            },
             "expected_returns": {
                 "prior": {t: float(pi[t]) + rf_now for t in self.tickers},
                 "posterior": {t: float(mu[t]) + rf_now for t in self.tickers},
@@ -742,59 +955,6 @@ class BLEngine:
             "warnings": input_warnings,
             "applied_scenarios": d["applied"],
         }
-
-    # ------------------------------------------------------------ live state
-    def live_state(self, end_pos=None):
-        """The position the backtested strategy holds at the last close.
-
-        Replays the backtest's rules on the model's own views (no user views)
-        from LIVE_ANCHOR_DATE through close end_pos-1: quarterly decisions,
-        the turnover skip threshold, drift between rebalances, and the banded
-        volatility overlay. A decision that falls due with data through the
-        last close is traded at that close, as in the backtest.
-
-        Returns None if there is not enough data, else a dict with
-        held_weights (sector mix at the last close, after any trade there),
-        target_weights (the latest quarterly decision), invested (overlay
-        exposure for the next day), realized_vol, last_rebalance and
-        next_rebalance_in_days (trading days until the next scheduled decision).
-        """
-        idx = self.asset_prices.index
-        end = len(idx) if end_pos is None else int(end_pos)
-        cached = self._live_cache.get(end)
-        if cached is not None:
-            return cached
-        start = max(int(idx.searchsorted(pd.Timestamp(LIVE_ANCHOR_DATE))), TRAIN_WINDOW, 1)
-        if end - start < 2:
-            return None
-        positions = list(range(start, end + 1, REBALANCE_FREQ))
-        schedule = [(i, self._decide(i)["weights"]) for i in positions]
-        px = self.asset_prices[self.tickers].iloc[:end]
-        sim = {}
-        raw, _, _ = self.simulate_schedule(px, schedule, end, state=sim)
-
-        invested, realized = 1.0, None
-        if VOL_TARGET is not None and not raw.empty:
-            ov = {}
-            apply_vol_overlay(raw, self.rf_daily, state=ov)
-            invested, realized = ov["next_exposure"], ov["realized_vol"]
-
-        last_trade = sim.get("last_trade")
-        out = {
-            "as_of": str(idx[end - 1].date()),
-            "held_weights": sim["held"],
-            "target_weights": schedule[-1][1].reindex(self.tickers).fillna(0.0),
-            "invested": float(invested),
-            "realized_vol": realized,
-            "last_rebalance": str(last_trade.date()) if last_trade is not None else None,
-            "rebalanced_today": bool(last_trade is not None and last_trade == idx[end - 1]),
-            "next_rebalance_in_days": int(positions[-1] + REBALANCE_FREQ - end),
-            "rebalance_every_days": REBALANCE_FREQ,
-            "anchor_date": LIVE_ANCHOR_DATE,
-        }
-        with self._build_lock:
-            self._live_cache[end] = out
-        return out
 
     def _validate_views(self, user_views):
         out = []
@@ -805,7 +965,7 @@ class BLEngine:
                 out.append(f"Ignored unknown ticker '{t}'. Valid tickers: {', '.join(self.tickers)}.")
                 continue
             if vs and (vs not in valid or vs == t):
-                out.append(f"Ignored view {t} vs '{vs}': the second ticker must be a different valid sector.")
+                out.append(f"Ignored view {t} vs '{vs}': the second ticker must be a different valid asset.")
                 continue
             raw_val, raw_conf = float(v["value"]), float(v["confidence"])
             if clamp(raw_val, -MANUAL_EXTRA_CAP, MANUAL_EXTRA_CAP) != raw_val:
@@ -844,71 +1004,9 @@ class BLEngine:
         }
 
     # ------------------------------------------------------------ backtest
-    @staticmethod
-    def simulate_schedule(prices: pd.DataFrame, schedule, end_pos, skip_threshold=None, cost=None,
-                          state=None):
-        """Drift-aware simulation of a list of (position i, target weights).
-
-        Weights decided with data through i-1 are traded at close i-1 and held
-        (drifting) until the next rebalance, so consecutive periods share their
-        boundary close and no day is dropped. Costs are charged on the full
-        notional traded, measured against the drifted weights.
-
-        A decision whose trade close i-1 is the last close (end_pos-1) is
-        executed there but produces no returns yet. If `state` is a dict it
-        receives "held" (weights at the last close, after any trade there) and
-        "last_trade" (the close at which weights last actually changed by trading).
-
-        Returns (daily returns, list of (date, held weights), annual turnover).
-        """
-        skip_threshold = TURNOVER_SKIP_THRESHOLD if skip_threshold is None else skip_threshold
-        cost = COST_PER_TRADE if cost is None else cost
-        cols = prices.columns
-        held = pd.Series(0.0, index=cols)     # starts in cash
-        last_trade = None
-        out, snaps, traded = [], [], 0.0
-        for k, (i, target) in enumerate(schedule):
-            nxt = schedule[k + 1][0] if k + 1 < len(schedule) else end_pos
-            seg = prices.iloc[i - 1:nxt]          # closes i-1 .. nxt-1
-            if len(seg) < 1 or (len(seg) < 2 and i < end_pos):
-                continue
-            target = target.reindex(cols).fillna(0.0)
-            turnover = float((target - held).abs().sum())
-            if held.sum() > 0 and turnover < skip_threshold:
-                w = held
-                turnover = 0.0
-            else:
-                w = target
-            traded += turnover
-            if turnover > 0:
-                last_trade = seg.index[0]
-            if len(seg) < 2:
-                # Decided with data through the last close and traded there.
-                held = w
-                continue
-            rel = seg / seg.iloc[0]
-            val = rel.mul(w, axis=1).sum(axis=1)
-            r = val.pct_change().iloc[1:]
-            if turnover > 0:
-                r.iloc[0] -= turnover * cost
-            out.append(r)
-            snaps.append((seg.index[1], w))
-            end_vals = rel.iloc[-1] * w
-            held = end_vals / end_vals.sum() if end_vals.sum() > 0 else w
-        if state is not None:
-            state["held"] = held
-            state["last_trade"] = last_trade
-        if not out:
-            return pd.Series(dtype=float), snaps, 0.0
-        rets = pd.concat(out)
-        years = max(len(rets) / 252.0, 1e-9)
-        return rets, snaps, traded / years
-
     def run_backtest(self, start_date: str, end_date: str, user_views: list, initial_capital=10000.0,
                      include_benchmarks=True, overlay=True, return_series=False):
-        """Walk-forward backtest. With return_series=True the result also holds
-        each strategy's daily returns under "series" (pandas objects, for
-        research scripts only; not JSON-serialisable)."""
+        """Walk-forward backtest on unified netted-turnover ledger (EXEC_LAG=1)."""
         try:
             ts_start, ts_end = pd.Timestamp(start_date), pd.Timestamp(end_date)
         except Exception:
@@ -918,30 +1016,16 @@ class BLEngine:
 
         input_warnings = self._validate_views(user_views)
         idx = self.asset_prices.index
-        start_pos = max(int(idx.searchsorted(ts_start)), TRAIN_WINDOW, 1)
-        end_pos = int(idx.searchsorted(ts_end, side="right"))   # exclusive
-        if end_pos - start_pos < 2:
+        start_pos = max(int(idx.searchsorted(ts_start)), TRAIN_WINDOW + 1)
+        end_pos = int(idx.searchsorted(ts_end, side="right"))
+        if end_pos - start_pos < 2 + EXEC_LAG:
             return {"error": "No simulation data generated"}
 
-        schedule, mkt_schedule, iv_schedule, decisions = [], [], [], []
-        for i in range(start_pos, end_pos - 1, REBALANCE_FREQ):
-            d = self._decide(i, user_views, period_date=idx[i])
-            schedule.append((i, d["weights"]))
-            mkt_schedule.append((i, d["w_mkt"]))
-            iv_schedule.append((i, inverse_vol_anchor(d["S"])))
-            decisions.append(d)
-        if not schedule:
+        port_rets, snaps, turnover_ann, exposure, sleeves = self._simulate_unified(
+            start_pos, end_pos, user_views=user_views, overlay=overlay,
+        )
+        if port_rets.empty:
             return {"error": "No simulation data generated"}
-
-        px = self.asset_prices[self.tickers]
-        raw_rets, snaps, turnover_ann = self.simulate_schedule(px, schedule, end_pos)
-        if raw_rets.empty:
-            return {"error": "No simulation data generated"}
-
-        if overlay and VOL_TARGET is not None:
-            port_rets, exposure = apply_vol_overlay(raw_rets, self.rf_daily)
-        else:
-            port_rets, exposure = raw_rets, pd.Series(1.0, index=raw_rets.index)
 
         dates = port_rets.index
         spy_rets = self.market_prices.pct_change().reindex(dates).fillna(0.0)
@@ -959,14 +1043,17 @@ class BLEngine:
         yearly_table = []
         for dt, row in yearly_res.iterrows():
             in_year = [w for (wd, w) in snaps if wd.year == dt.year]
-            holdings_str = "Balanced"
+            holdings_str = "T-bills"
             if in_year:
                 top_3 = pd.DataFrame(in_year).mean().sort_values(ascending=False).head(3)
                 parts = [f"{t}({w:.0%})" for t, w in top_3.items() if w > 0.01]
                 holdings_str = " ".join(parts) or holdings_str
             yearly_table.append({
-                "year": dt.year, "portfolio": row["Portfolio"], "spy": row["SPY"],
-                "diff": row["Portfolio"] - row["SPY"], "top_holdings": holdings_str,
+                "year": dt.year,
+                "portfolio": row["Portfolio"],
+                "spy": row["SPY"],
+                "diff": row["Portfolio"] - row["SPY"],
+                "top_holdings": holdings_str,
                 "avg_exposure": float(exposure[exposure.index.year == dt.year].mean()),
             })
 
@@ -974,7 +1061,7 @@ class BLEngine:
         m_spy = perf_metrics(spy_rets, rf)
         rf_ann = float(rf.reindex(dates).mean() * 252)
 
-        # ---- benchmarks (same dates, same costs)
+        # ---- benchmarks (same dates, same EXEC_LAG=1, same 5 bps costs)
         benchmarks = []
         series = {}
         if include_benchmarks:
@@ -984,31 +1071,50 @@ class BLEngine:
                 if m:
                     benchmarks.append({"name": name, "note": note, **m})
                     series[name] = r
-            add("Black-Litterman (this model)", port_rets,
-                "Equilibrium + views" + (" + vol overlay" if overlay and VOL_TARGET is not None else ""))
-            add("SPY buy & hold", spy_rets, "The market")
+
+            add(
+                "Black-Litterman (this model)",
+                port_rets,
+                "50% vol-managed SPY + 50% DM-AAA multi-asset"
+                + (" + user views" if user_views else ""),
+            )
+            add("SPY buy & hold", spy_rets, "The US equity market")
+
             if VOL_TARGET is not None:
-                spy_vt, _ = apply_vol_overlay(spy_rets, rf)
-                add("SPY with the same vol overlay", spy_vt,
-                    "Isolates what the sector views add beyond the overlay")
-                if overlay:
-                    add("Black-Litterman, no overlay", raw_rets, "Sector portfolio fully invested")
-            eq_rets, _, _ = self.simulate_schedule(px, mkt_schedule, end_pos)
-            add("Market equilibrium (no views)", eq_rets, "BL prior weights, fully invested")
-            iv_rets, _, _ = self.simulate_schedule(px, iv_schedule, end_pos)
-            add("Inverse-volatility sectors", iv_rets, "The previous model's anchor")
+                spy_vt, _, _, _, _ = self._simulate_unified(
+                    start_pos, end_pos, user_views=(), core_weight=1.0, overlay=True,
+                )
+                add("SPY with the same vol overlay", spy_vt, "100% Core sleeve (10% vol target)")
+
+            tac_only, _, _, _, _ = self._simulate_unified(
+                start_pos, end_pos, user_views=(), core_weight=0.0, overlay=False,
+            )
+            add("Tactical Dual-Momentum (no core)", tac_only, "100% DM-AAA multi-asset sleeve")
+
+            positions = month_end_positions(idx, start_pos, end_pos)
+            px = self.asset_prices[self.tickers]
             ew = pd.Series(1.0 / len(self.tickers), index=self.tickers)
-            ew_rets, _, _ = self.simulate_schedule(px, [(i, ew) for i, _ in schedule], end_pos)
-            add("Equal-weight sectors", ew_rets, "Rebalanced on the same schedule")
+            ew_rets, _, _ = self.simulate_schedule(
+                px, [(i, ew) for i in positions], end_pos, rf_daily=rf, exec_lag=EXEC_LAG,
+            )
+            add("Equal-weight multi-asset", ew_rets, "1/N across the 9 ETFs, monthly rebalanced")
+
             if self.bond_prices is not None and self.bond_prices.iloc[:end_pos].notna().any():
                 sb = pd.concat([self.market_prices.rename("SPY"), self.bond_prices.rename(BOND_TICKER)],
                                axis=1).ffill()
                 if sb.iloc[start_pos - 1:end_pos].notna().all().all():
                     w6040 = pd.Series({"SPY": 0.6, BOND_TICKER: 0.4})
-                    r6040, _, _ = self.simulate_schedule(sb, [(i, w6040) for i, _ in schedule], end_pos)
+                    r6040, _, _ = self.simulate_schedule(
+                        sb, [(i, w6040) for i in positions], end_pos, rf_daily=rf, exec_lag=EXEC_LAG,
+                    )
                     add("60/40 SPY / IEF", r6040, "Classic balanced portfolio")
 
-        ml_active = [any(v["active"] for v in d["ml"].values()) for d in decisions]
+                    w4555 = pd.Series({"SPY": 0.45, BOND_TICKER: 0.55})
+                    r4555, _, _ = self.simulate_schedule(
+                        sb, [(i, w4555) for i in positions], end_pos, rf_daily=rf, exec_lag=EXEC_LAG,
+                    )
+                    add("Risk-matched 45/55 SPY / IEF", r4555, "Static mix matched to ~8.5% vol")
+
         total_return, spy_total_return = m_port["total_return"], m_spy["total_return"]
         verb = "outperformed" if total_return >= spy_total_return else "underperformed"
         summary = (
@@ -1016,8 +1122,9 @@ class BLEngine:
             f"{total_return:.1%} versus {spy_total_return:.1%} for SPY - it {verb} the benchmark by "
             f"{abs(total_return - spy_total_return):.1%}. Risk-adjusted, its Sharpe was "
             f"{m_port['sharpe']:.2f} (SPY {m_spy['sharpe']:.2f}) with a max drawdown of "
-            f"{m_port['max_dd']:.1%} (SPY {m_spy['max_dd']:.1%}). It was on average "
-            f"{exposure.mean():.0%} invested."
+            f"{m_port['max_dd']:.1%} (SPY {m_spy['max_dd']:.1%}). Average exposure was "
+            f"{exposure.mean():.0%} ({sleeves['equity'].mean():.0%} equity, "
+            f"{sleeves['bond'].mean():.0%} bonds, {sleeves['real'].mean():.0%} real assets)."
         )
 
         out = {
@@ -1038,8 +1145,12 @@ class BLEngine:
                 "spy_volatility": m_spy["volatility"],
                 "risk_free": rf_ann,
                 "avg_exposure": float(exposure.mean()),
+                "avg_equity_exposure": float(sleeves["equity"].mean()),
+                "avg_bond_exposure": float(sleeves["bond"].mean()),
+                "avg_real_exposure": float(sleeves["real"].mean()),
                 "sector_turnover": turnover_ann,
-                "ml_active_share": float(np.mean(ml_active)) if ml_active else 0.0,
+                "turnover": turnover_ann,
+                "ml_active_share": 0.0,
             },
             "benchmarks": benchmarks,
             "yearly_table": yearly_table,

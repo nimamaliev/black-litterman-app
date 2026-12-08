@@ -1,5 +1,6 @@
 import os
 import logging
+import tempfile
 import yfinance as yf
 import pandas as pd
 from datetime import datetime, timedelta
@@ -11,11 +12,18 @@ logger = logging.getLogger(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PRICES_FILE = os.path.join(BASE_DIR, "data", "prices.parquet")
 
-# Your Tickers
+# 9-ETF Multi-Asset Universe + 13-week T-bills (all trading continuously since Feb 2006)
 TICKERS = [
-    "XLB", "XLC", "XLE", "XLF", "XLI", "XLK", "XLP", "XLRE", "XLU", "XLV", "XLY",
-    "SPY", "^IRX", "VNQ", "VOX",
-    "IEF",  # 7-10y Treasuries, for the 60/40 benchmark
+    "SPY",   # US Equities
+    "EFA",   # International Developed Equities
+    "EEM",   # Emerging Market Equities
+    "VNQ",   # US Real Estate (REITs)
+    "IEF",   # 7-10y US Treasuries
+    "TLT",   # 20+y US Treasuries
+    "TIP",   # US TIPS (Inflation-Protected Treasuries)
+    "GLD",   # Gold
+    "DBC",   # Broad Commodities
+    "^IRX",  # 13-week US T-bill yield
 ]
 START_DATE = "2005-01-01"
 
@@ -58,9 +66,11 @@ def download_and_flatten(tickers, start_date):
     DatetimeIndex. Shared by the cache writer below and engine.download_prices()
     so the download + flattening logic lives in exactly one place.
     """
-    # Put yfinance's SQLite cache in a writable location on Render.
+    # Put yfinance's SQLite cache in a writable temp directory (cross-platform).
     try:
-        yf.set_tz_cache_location("/tmp/yf_cache")
+        cache_dir = os.path.join(tempfile.gettempdir(), "yf_cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        yf.set_tz_cache_location(cache_dir)
     except Exception as e:
         logger.warning("Could not set yfinance cache location: %s", e)
 
