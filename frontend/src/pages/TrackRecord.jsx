@@ -46,6 +46,37 @@ export default function TrackRecord() {
         </div>
       )}
 
+      {data && data.gaps && data.gaps.length > 0 && (
+        <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-4 space-y-1.5">
+          <div className="flex items-center gap-2 text-amber-400 text-xs font-bold uppercase">
+            <AlertTriangle size={14} /> Recording gaps ({data.missing_trading_days} missing trading days)
+          </div>
+          <ul className="text-xs text-amber-200/90 list-disc list-inside space-y-0.5 font-mono">
+            {data.gaps.map((g, idx) => (
+              <li key={idx}>
+                {g.first_missing} to {g.last_missing} ({g.trading_days} trading days between {g.after} and {g.before})
+              </li>
+            ))}
+          </ul>
+          <p className="text-xs text-amber-200/70">
+            During each gap, performance assumes the last recorded portfolio was held unchanged.
+          </p>
+        </div>
+      )}
+
+      {data && data.model_versions && data.model_versions.length > 1 && (
+        <div className="bg-slate-800/60 border border-slate-700 rounded-xl p-4 space-y-1.5">
+          <p className="text-xs text-slate-400 uppercase font-bold">Model Version History</p>
+          <div className="flex flex-wrap gap-2 text-xs font-mono">
+            {data.model_versions.map((seg, idx) => (
+              <span key={idx} className="bg-slate-900 border border-slate-700 px-2.5 py-1 rounded text-slate-300">
+                {seg.model_version}: {seg.first} → {seg.last} ({seg.rows} rows)
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
       {data && data.metrics && (
         <>
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">

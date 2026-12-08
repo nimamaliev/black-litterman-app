@@ -36,10 +36,15 @@ Pipeline at every rebalance date, using only data available on that date:
 5. Defensive overlay. Daily exposure is scaled so trailing realised volatility
    stays near VOL_TARGET; the remainder earns the T-bill rate. Exposure changes
    pay transaction costs and only happen outside a no-trade band.
+
+Live position (BLEngine.live_state). The live recommendation is not "today's
+optimum": it replays exactly the backtest's rules from LIVE_ANCHOR_DATE
+(quarterly rebalances, the turnover skip threshold, drift between rebalances,
+and the banded overlay) and reports the position that strategy holds at the
+last close. So the live track record measures the strategy that was backtested.
 """
 import logging
 import threading
-import warnings
 
 import numpy as np
 import pandas as pd
@@ -50,10 +55,12 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
 
-warnings.filterwarnings("ignore")
 logger = logging.getLogger(__name__)
 
-MODEL_VERSION = "bl-2.0"
+# bl-2.0: live rows were today's optimum, re-optimised daily, overlay unbanded.
+# bl-2.1: live rows are the held position of the backtested strategy (live_state).
+MODEL_VERSION = "bl-2.1"
+LIVE_ANCHOR_DATE = "2007-01-01"  # live schedule origin; same as the default backtest start
 
 # ==========================================
 # CONSTANTS & CONFIG
@@ -110,6 +117,16 @@ BOND_TICKER = "IEF"           # 7-10y Treasuries, used for the 60/40 benchmark
 # ==========================================
 def clamp(x, lo, hi):
     return max(lo, min(hi, x))
+
+
+def _parse_date(value):
+    """pd.Timestamp for a date string, or None if empty or unparseable."""
+    if not value:
+        return None
+    try:
+        return pd.Timestamp(value)
+    except (ValueError, TypeError):
+        return None
 
 
 def download_prices(symbols, start_date):
@@ -377,9 +394,13 @@ def realized_vol_estimate(rets: pd.Series, lookback: int = None, kind: str = Non
 
 
 def apply_vol_overlay(rets: pd.Series, rf_daily: pd.Series, target=None, lookback=None,
-                      band=None, cost=None):
+                      band=None, cost=None, state=None):
     """Scale exposure so trailing realised vol ~ target. The signal uses returns
     up to t-1 only; exposure changes pay `cost` per unit traded.
+
+    If `state` is a dict, it receives "next_exposure" (the exposure set at the
+    last close, i.e. held during the next day) and "realized_vol" (the
+    estimate at the last close).
 
     Returns (overlaid returns, exposure series)."""
     target = VOL_TARGET if target is None else target
@@ -395,6 +416,10 @@ def apply_vol_overlay(rets: pd.Series, rf_daily: pd.Series, target=None, lookbac
         v = raw[t]
         if np.isfinite(v) and abs(v - cur) > band:
             cur = v
+    if state is not None:
+        state["next_exposure"] = float(cur)
+        last_vol = float(realized.iloc[-1]) if len(realized) else float("nan")
+        state["realized_vol"] = last_vol if np.isfinite(last_vol) else None
     exposure = pd.Series(held, index=rets.index)
     rf = rf_daily.reindex(rets.index).ffill().fillna(DEFAULT_RF / 252)
     trade_cost = exposure.diff().abs().fillna(0.0) * cost
@@ -413,6 +438,7 @@ class BLEngine:
         self._ml_cache = {}
         self._feat_cache = {}
         self._base_cache = {}
+        self._live_cache = {}
         # Serialises the cached builds below so a request and the startup
         # warm-up never compute the same thing twice side by side.
         self._build_lock = threading.RLock()
@@ -599,11 +625,11 @@ class BLEngine:
             vs = v.get("versus") or None
             if t not in tickers or (vs is not None and vs not in tickers) or vs == t:
                 continue
-            sd, ed = v.get("start_date"), v.get("end_date")
+            sd, ed = _parse_date(v.get("start_date")), _parse_date(v.get("end_date"))
             if period_date is not None:
-                if sd and period_date < pd.Timestamp(sd):
+                if sd is not None and period_date < sd:
                     continue
-                if ed and period_date > pd.Timestamp(ed):
+                if ed is not None and period_date > ed:
                     continue
             extra = float(clamp(float(v["value"]), -MANUAL_EXTRA_CAP, MANUAL_EXTRA_CAP))
             conf = float(clamp(float(v["confidence"]), CONF_CAP_LO, CONF_CAP_HI))
@@ -637,7 +663,10 @@ class BLEngine:
     # ------------------------------------------------------------ scenario
     def run_scenario(self, user_views: list, target_date: str = None):
         if target_date:
-            i = int(self.asset_prices.index.searchsorted(pd.Timestamp(target_date), side="right"))
+            ts = _parse_date(target_date)
+            if ts is None:
+                return {"error": "Invalid date format. Please use YYYY-MM-DD."}
+            i = int(self.asset_prices.index.searchsorted(ts, side="right"))
         else:
             i = len(self.asset_prices)
         if i < TRAIN_WINDOW:
@@ -654,13 +683,12 @@ class BLEngine:
         port_ret = float(weights.values @ mu.values) + rf_now
         port_vol = float(np.sqrt(max(weights.values @ S_post.values @ weights.values, 0.0)))
 
-        exposure = 1.0
-        realized_vol = None
-        if VOL_TARGET is not None:
-            recent = d["train"].pct_change().iloc[-VOL_TARGET_LOOKBACK:]
-            realized_vol = float(np.nanstd(recent.values @ weights.values, ddof=1) * np.sqrt(252))
-            if realized_vol > 1e-9:
-                exposure = float(np.clip(VOL_TARGET / realized_vol, EXPOSURE_FLOOR, EXPOSURE_CAP))
+        # Exposure is the overlay state of the live (backtest-consistent)
+        # strategy, not a fresh vol estimate on today's optimum, so the
+        # dashboard, the backtest and the track record all agree.
+        live = self.live_state(end_pos=i)
+        exposure = live["invested"] if live else 1.0
+        realized_vol = live["realized_vol"] if live else None
 
         sharpe_val = (port_ret - rf_now) / port_vol if port_vol > 1e-9 else 0.0
         ranked = sorted(weights.to_dict().items(), key=lambda kv: kv[1], reverse=True)
@@ -676,8 +704,18 @@ class BLEngine:
         )
         if d["applied"]:
             summary += f" Your views ({', '.join(d['applied'])}) have been incorporated."
-        summary += (f" Given current volatility, the model recommends being about "
+        summary += (f" Given recent volatility, the model is about "
                     f"{exposure:.0%} invested and {1 - exposure:.0%} in cash.")
+        if live:
+            summary += (f" The live portfolio rebalances its sectors quarterly: last on "
+                        f"{live['last_rebalance'] or 'n/a'}, next in about "
+                        f"{live['next_rebalance_in_days']} trading days.")
+
+        live_out = None
+        if live:
+            live_out = {k: v for k, v in live.items() if k not in ("held_weights", "target_weights")}
+            live_out["held_weights"] = live["held_weights"].to_dict()
+            live_out["target_weights"] = live["target_weights"].to_dict()
 
         return {
             "date": str(current_date.date()),
@@ -685,13 +723,17 @@ class BLEngine:
             "exposure": {"invested": exposure, "cash": 1.0 - exposure,
                          "vol_target": VOL_TARGET, "realized_vol": realized_vol},
             "weights": weights.to_dict(),
+            "live": live_out,
             "equilibrium_weights": d["w_mkt"].to_dict(),
             "active_weights": (weights - d["w_mkt"]).to_dict(),
             "views": d["views"],
             "ml": d["ml"],
             "regime": {"volatility": vol_regime},
             "metrics": {"delta": round(d["delta"], 2), "expected_return": port_ret,
-                        "volatility": port_vol, "risk_free": rf_now},
+                        "volatility": port_vol, "risk_free": rf_now,
+                        # The same portfolio scaled by the overlay exposure (rest in T-bills).
+                        "invested_expected_return": exposure * (port_ret - rf_now) + rf_now,
+                        "invested_volatility": exposure * port_vol},
             "expected_returns": {
                 "prior": {t: float(pi[t]) + rf_now for t in self.tickers},
                 "posterior": {t: float(mu[t]) + rf_now for t in self.tickers},
@@ -700,6 +742,59 @@ class BLEngine:
             "warnings": input_warnings,
             "applied_scenarios": d["applied"],
         }
+
+    # ------------------------------------------------------------ live state
+    def live_state(self, end_pos=None):
+        """The position the backtested strategy holds at the last close.
+
+        Replays the backtest's rules on the model's own views (no user views)
+        from LIVE_ANCHOR_DATE through close end_pos-1: quarterly decisions,
+        the turnover skip threshold, drift between rebalances, and the banded
+        volatility overlay. A decision that falls due with data through the
+        last close is traded at that close, as in the backtest.
+
+        Returns None if there is not enough data, else a dict with
+        held_weights (sector mix at the last close, after any trade there),
+        target_weights (the latest quarterly decision), invested (overlay
+        exposure for the next day), realized_vol, last_rebalance and
+        next_rebalance_in_days (trading days until the next scheduled decision).
+        """
+        idx = self.asset_prices.index
+        end = len(idx) if end_pos is None else int(end_pos)
+        cached = self._live_cache.get(end)
+        if cached is not None:
+            return cached
+        start = max(int(idx.searchsorted(pd.Timestamp(LIVE_ANCHOR_DATE))), TRAIN_WINDOW, 1)
+        if end - start < 2:
+            return None
+        positions = list(range(start, end + 1, REBALANCE_FREQ))
+        schedule = [(i, self._decide(i)["weights"]) for i in positions]
+        px = self.asset_prices[self.tickers].iloc[:end]
+        sim = {}
+        raw, _, _ = self.simulate_schedule(px, schedule, end, state=sim)
+
+        invested, realized = 1.0, None
+        if VOL_TARGET is not None and not raw.empty:
+            ov = {}
+            apply_vol_overlay(raw, self.rf_daily, state=ov)
+            invested, realized = ov["next_exposure"], ov["realized_vol"]
+
+        last_trade = sim.get("last_trade")
+        out = {
+            "as_of": str(idx[end - 1].date()),
+            "held_weights": sim["held"],
+            "target_weights": schedule[-1][1].reindex(self.tickers).fillna(0.0),
+            "invested": float(invested),
+            "realized_vol": realized,
+            "last_rebalance": str(last_trade.date()) if last_trade is not None else None,
+            "rebalanced_today": bool(last_trade is not None and last_trade == idx[end - 1]),
+            "next_rebalance_in_days": int(positions[-1] + REBALANCE_FREQ - end),
+            "rebalance_every_days": REBALANCE_FREQ,
+            "anchor_date": LIVE_ANCHOR_DATE,
+        }
+        with self._build_lock:
+            self._live_cache[end] = out
+        return out
 
     def _validate_views(self, user_views):
         out = []
@@ -750,7 +845,8 @@ class BLEngine:
 
     # ------------------------------------------------------------ backtest
     @staticmethod
-    def simulate_schedule(prices: pd.DataFrame, schedule, end_pos, skip_threshold=None, cost=None):
+    def simulate_schedule(prices: pd.DataFrame, schedule, end_pos, skip_threshold=None, cost=None,
+                          state=None):
         """Drift-aware simulation of a list of (position i, target weights).
 
         Weights decided with data through i-1 are traded at close i-1 and held
@@ -758,17 +854,23 @@ class BLEngine:
         boundary close and no day is dropped. Costs are charged on the full
         notional traded, measured against the drifted weights.
 
+        A decision whose trade close i-1 is the last close (end_pos-1) is
+        executed there but produces no returns yet. If `state` is a dict it
+        receives "held" (weights at the last close, after any trade there) and
+        "last_trade" (the close at which weights last actually changed by trading).
+
         Returns (daily returns, list of (date, held weights), annual turnover).
         """
         skip_threshold = TURNOVER_SKIP_THRESHOLD if skip_threshold is None else skip_threshold
         cost = COST_PER_TRADE if cost is None else cost
         cols = prices.columns
         held = pd.Series(0.0, index=cols)     # starts in cash
+        last_trade = None
         out, snaps, traded = [], [], 0.0
         for k, (i, target) in enumerate(schedule):
             nxt = schedule[k + 1][0] if k + 1 < len(schedule) else end_pos
             seg = prices.iloc[i - 1:nxt]          # closes i-1 .. nxt-1
-            if len(seg) < 2:
+            if len(seg) < 1 or (len(seg) < 2 and i < end_pos):
                 continue
             target = target.reindex(cols).fillna(0.0)
             turnover = float((target - held).abs().sum())
@@ -778,6 +880,12 @@ class BLEngine:
             else:
                 w = target
             traded += turnover
+            if turnover > 0:
+                last_trade = seg.index[0]
+            if len(seg) < 2:
+                # Decided with data through the last close and traded there.
+                held = w
+                continue
             rel = seg / seg.iloc[0]
             val = rel.mul(w, axis=1).sum(axis=1)
             r = val.pct_change().iloc[1:]
@@ -787,6 +895,9 @@ class BLEngine:
             snaps.append((seg.index[1], w))
             end_vals = rel.iloc[-1] * w
             held = end_vals / end_vals.sum() if end_vals.sum() > 0 else w
+        if state is not None:
+            state["held"] = held
+            state["last_trade"] = last_trade
         if not out:
             return pd.Series(dtype=float), snaps, 0.0
         rets = pd.concat(out)

@@ -29,18 +29,23 @@ DEFAULT_URL = ("https://raw.githubusercontent.com/nimamaliev/black-litterman-app
 
 
 def build_row(engine) -> dict:
-    """Today's live recommendation (no user views) as a flat CSV row."""
-    rec = engine.run_scenario([])
-    if "error" in rec:
-        raise RuntimeError(rec["error"])
+    """Today's live position (no user views) as a flat CSV row.
+
+    The weights are the sector mix the backtested strategy holds at the last
+    close (quarterly rebalances, drift in between; see BLEngine.live_state),
+    and `invested` is its banded overlay exposure for the next day.
+    """
+    live = engine.live_state()
+    if live is None:
+        raise RuntimeError("Not enough data to compute the live position.")
     row = {
-        "data_date": rec["date"],
+        "data_date": live["as_of"],
         "recorded_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "model_version": rec.get("model_version", MODEL_VERSION),
-        "invested": round(rec["exposure"]["invested"], 6),
+        "model_version": MODEL_VERSION,
+        "invested": round(live["invested"], 6),
     }
     for t in engine.tickers:
-        row[f"w_{t}"] = round(rec["weights"].get(t, 0.0), 6)
+        row[f"w_{t}"] = round(float(live["held_weights"].get(t, 0.0)), 6)
     return row
 
 
@@ -74,6 +79,36 @@ def load_records(path: str = TRACK_FILE, url: str = None) -> pd.DataFrame:
     if os.path.exists(path):
         return pd.read_csv(path, dtype={"data_date": str})
     return pd.DataFrame()
+
+
+def find_gaps(record_dates, trading_days) -> list:
+    """Stretches of trading days with no recorded recommendation between two
+    consecutive records. During a gap the evaluation keeps holding the last
+    recorded position (what a follower of the log would have done)."""
+    gaps = []
+    for a, b in zip(record_dates, record_dates[1:]):
+        missing = trading_days[(trading_days > a) & (trading_days < b)]
+        if len(missing):
+            gaps.append({"after": str(a.date()), "before": str(b.date()),
+                         "first_missing": str(missing[0].date()),
+                         "last_missing": str(missing[-1].date()),
+                         "trading_days": int(len(missing))})
+    return gaps
+
+
+def version_segments(records: pd.DataFrame) -> list:
+    """Consecutive runs of rows recorded under the same model version."""
+    if "model_version" not in records.columns:
+        return []
+    segs = []
+    for _, r in records.iterrows():
+        v = str(r["model_version"])
+        if segs and segs[-1]["model_version"] == v:
+            segs[-1]["last"] = r["data_date"]
+            segs[-1]["rows"] += 1
+        else:
+            segs.append({"model_version": v, "first": r["data_date"], "last": r["data_date"], "rows": 1})
+    return segs
 
 
 def evaluate(records: pd.DataFrame, engine, initial_capital: float = 10000.0) -> dict:
@@ -112,14 +147,29 @@ def evaluate(records: pd.DataFrame, engine, initial_capital: float = 10000.0) ->
             cur = grown / grown.sum() if grown.sum() > 0 else cur
         held, held_exp = cur, inv
 
+    dates = [d for d, _, _ in rec_rows]
+    gaps = find_gaps(dates, idx)
+    since_last = idx[idx > dates[-1]]
     payload = {
         "records": [{"data_date": str(d.date()), "invested": inv,
                      "weights": {t: float(v) for t, v in w.items()}} for d, w, inv in rec_rows],
         "first_record": str(rec_rows[0][0].date()),
         "last_record": str(rec_rows[-1][0].date()),
+        "gaps": gaps,
+        "missing_trading_days": int(sum(g["trading_days"] for g in gaps)),
+        # Trading days in the price data after the last record (0 when current).
+        "days_since_last_record": int(len(since_last)),
+        "model_versions": version_segments(records),
     }
+    notes = []
+    if gaps:
+        notes.append(f"{payload['missing_trading_days']} trading day(s) have no recorded recommendation "
+                     f"({len(gaps)} gap(s)); the last recorded position is assumed held through each gap.")
+    if len(payload["model_versions"]) > 1:
+        notes.append("The model version changed during the record; see the version history.")
     if not out:
-        payload["message"] = "Recommendations recorded, but no trading days have passed since the first one."
+        payload["message"] = " ".join(
+            ["Recommendations recorded, but no trading days have passed since the first one."] + notes)
         return payload
 
     rets = pd.Series(dict(out)).sort_index()
@@ -133,6 +183,8 @@ def evaluate(records: pd.DataFrame, engine, initial_capital: float = 10000.0) ->
         "trading_days": int(len(rets)),
     })
     if len(rets) < 252:
-        payload["message"] = (f"Only {len(rets)} trading days of live history so far; "
-                              "metrics are not yet meaningful.")
+        notes.insert(0, f"Only {len(rets)} trading days of live history so far; "
+                        "metrics are not yet meaningful.")
+    if notes:
+        payload["message"] = " ".join(notes)
     return payload
