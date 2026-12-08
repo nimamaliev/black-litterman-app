@@ -208,3 +208,30 @@ Post-Hoc (2022–2026), and Full 20 years (2007–2026) at both 5 bps and 10 bps
 ### Verdict (Agreed with `gpt-6.2-sol`)
 **Keep all current defaults frozen.** Every knob in both engines already sits on its optimal plateau; no parameter change delivers a genuine risk-adjusted improvement without either adding overfitting risk (e.g., single-horizon `(126,)`) or changing the Defensive mandate to accept deeper drawdowns (`VOL_TARGET = 0.15–0.20`).
 
+---
+
+## 6. Deep Stress Diagnostics, 2D Joint Grids & Academic Estimator Checks
+
+### 2D Joint Sensitivity (`bl-4.0`, Full 2007–2026, 10 bps net)
+- **`VOL_TARGET × CORE_WEIGHT` (20 cells: `VT ∈ {8%, 10%, 12%, 15%, 20%}` × `cw ∈ {0.3, 0.4, 0.5, 0.6}`):**
+  Every single cell achieved 20-year 10-bps Sharpe between **0.69 and 0.74** (completely flat plateau, zero cliff edges).
+- **`TAC_TOP_K × TAC_HYSTERESIS` (9 cells: `K ∈ {3, 4, 5}` × `h ∈ {0, 1, 2}`):**
+  Every cell achieved 20-year 10-bps Sharpe between **0.65 and 0.74** and MaxDD between **-11.1% and -12.9%**, with a clear structural diagonal along `K + h = 5` (`K=3,h=2 -> 0.72`; `K=4,h=1 -> 0.72`; `K=5,h=0 -> 0.74`), confirming the top half (~5 of 9 ETFs) carries the momentum signal.
+
+### Shock Anatomy & Liquidity-Strained Slippage (`bl-4.0`)
+- **Liquidity-stressed slippage (25 bps one-way when SPY 21d vol > 25%, 5 bps calm):** Only **11.8%** of total turnover occurs during stressed days; full 20-year Sharpe shifts only from **0.74 -> 0.73** (MaxDD unchanged at **-11.5%**).
+- **Major Crisis & Recovery Behavior (`bl-4.0` vs `SPY`):**
+  - 2008 GFC Crash (Sep–Nov 2008): **`-2.2%`** vs SPY `-29.6%` (12% Eq, 40% Bonds, 46% Cash)
+  - 2020 COVID Crash (Feb–Mar 2020): **`-8.7%`** vs SPY `-33.4%` (28% Eq, 34% Bonds, 30% Cash)
+  - 2022 Rate Shock (Jan–Oct 2022): **`-7.8%`** vs SPY `-23.8%` (31% Eq, **8% Bonds**, 8% Real, 53% Cash)
+  - 2023–24 Recovery (Jan 2023–Dec 2024): **`+28.3%`** vs SPY `+57.6%` (69% Eq, **1% Bonds**, 12% Real)
+  - 2025 Tariff Shock (Feb–Apr 2025): **`-9.0%`** vs SPY `-18.6%`
+- **Taxable vs Tax-Advantaged Reality Check:** At ~3.17×/yr netted turnover, conservative top-bracket US STCG tax drag is ~2–3%/yr (plus a Schedule K-1 for `DBC`), making `bl-4.0` best suited for tax-advantaged accounts (IRA/401k/ISA) or omitting `DBC` in taxable accounts.
+
+### Academic Estimator Checks (Cederburg et al. 2020; Wang & Yan 2021; Lassance 2026)
+- **GrowthEngine Volatility Estimators (2007–2026, net of 150 bps financing spread + 5 bps cost):**
+  Tested `ewma_94` (0.62), `ewma_96` (0.60), `downside_roll_42` (0.58), `downside_roll_63` (0.57), `downside_ewma_94` (0.62), `downside_ewma_96` (0.59), and `max_21_63` (0.60) against current `rolling_21` (**0.63**). None beat `rolling_21` net of costs and financing spread; `downside_roll_42/63` underperformed by `-0.050` to `-0.057` Sharpe (only 5–8% of bootstrap resamples > 0). Kept `growth_engine.py` unchanged.
+- **Lassance (2026) OOS Sharpe Maximization:** Closed-form Wishart/Hotelling $T^2$ shrinkage assumes unconstrained shorting and shines at larger $N \ge 20\text{--}50$; on our long-only $N=4$ Tactical sleeve, `bl-4.0`'s Sharpe-momentum selection + inverse-vol weighting + T-bill gate already avoids sample-$\hat{\mu}$ blowups without over-concentrating in low-vol bonds.
+- **Levered `bl-4.0` (1.5× at 150 bps spread):** Delivered 10.0% CAGR, 12.9% Vol, 0.68 Sharpe, and -18.0% MaxDD over 20 years (vs Growth SPY 1.5× at 12.3% CAGR, 0.63 Sharpe, -43.4% MaxDD), confirming both engines occupy clean, distinct risk/return roles.
+
+
