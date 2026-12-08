@@ -175,3 +175,36 @@ Combining two orthogonal, low-correlation sleeves into ONE unified netted-turnov
 3. **Prospective validation:** 2022–2026 is a post-hoc stress test for `bl-4.0`. True
    out-of-sample evidence begins prospectively on the `track-record` branch under
    `model_version = "bl-4.0"`.
+
+---
+
+## 5. Parameter Sensitivity & Plateau Analysis (14 Existing Knobs, No New Features)
+
+To verify whether any existing setting in `bl-4.0` (`engine.py`) or `growth_engine.py`
+had room for non-fragile improvement, we ran a full one-at-a-time sensitivity sweep
+across all 10 `bl-4.0` knobs and all 4 `GrowthEngine` knobs over DEV (2007–2021),
+Post-Hoc (2022–2026), and Full 20 years (2007–2026) at both 5 bps and 10 bps (`EXEC_LAG=1`):
+
+### Defensive Engine (`bl-4.0`) Knob Map
+| Knob | Current Default | Sweep Range | Full 20yr Sharpe (5 bps) across range | Finding |
+|---|---|---|---|---|
+| `CORE_WEIGHT` | `0.50` | `0.0` .. `1.0` | `0.65 -> 0.71 -> 0.73 -> 0.74* -> 0.71 -> 0.61` | Smooth concave peak at `0.40–0.50` |
+| `VOL_TARGET` | `0.10` | `0.06` .. `0.20`, `None` | `0.72 -> 0.73 -> 0.74* -> 0.73 -> 0.74` (`0.67` if `None`) | Pure risk-dial: `0.10` gives 7.8% CAGR / -11.5% DD; `0.15` gives 8.6% / -13.8%; `0.20` gives 9.2% / -15.8% at identical ~0.72–0.73 10-bps Sharpe |
+| `VOL_TARGET_LOOKBACK` | `21` | `10, 21, 42, 63` | `0.72, 0.74*, 0.70, 0.71` | `21d` optimal on Sharpe, DD (-11.5%), and turnover (3.17× vs 4.64× at 10d) |
+| `VOL_ESTIMATOR` | `"rolling"` | `rolling, ewma, max` | `0.74*, 0.71, 0.69` | `rolling` strictly best across DEV and 2022–2026 |
+| `EXPOSURE_BAND` | `0.05` | `0.02` .. `0.15` | `0.73, 0.74*, 0.73, 0.72, 0.73` | Completely flat plateau |
+| `TURNOVER_SKIP_THRESHOLD` | `0.05` | `0.0` .. `0.15` | `0.72, 0.72, 0.74*, 0.73, 0.72, 0.73` | Flat on Sharpe; `0.15` lowers turnover to 2.55× but widens MaxDD to -14.3% |
+| `TAC_TOP_K` | `4` | `2, 3, 4, 5, 6` | `0.63, 0.70, 0.74*, 0.70, 0.70` | Smooth peak at `4` (3–6 all ≥ 0.70) |
+| `TAC_HYSTERESIS` | `1` | `0, 1, 2, 3` | `0.69, 0.74*, 0.68, 0.65` | `1` cuts turnover from 3.97× to 3.17× without excessive lag; noted as a real sensitivity |
+| `TAC_VOL_WINDOW` | `63` | `21` .. `252` | `0.68, 0.70, 0.74*, 0.72, 0.71` | Broad plateau at `63–126d` |
+| `TAC_HORIZONS` | `(63, 126, 252)` | 6 combinations | `0.58` .. `0.75` | Single-horizon `(126,)` hits 0.75 full / 0.90 DEV but collapses to `0.34` in 2022–2026; blended `(63, 126, 252)` is far more regime-balanced (`0.84` DEV / `0.48` 2022–2026) |
+
+### Growth Engine (`growth_engine.py`) Knob Map
+- `TARGET_VOL` (`0.20*`): `0.12 -> 0.59`, `0.15 -> 0.61`, `0.18 -> 0.62`, **`0.20* -> 0.63`** (CAGR 12.3%, MaxDD -43.4%), `0.25 -> 0.61`, `0.30 -> 0.60`.
+- `MAX_LEVERAGE` (`1.5*`): `1.0 -> 0.62`, `1.25 -> 0.62`, **`1.5* -> 0.63`**, `1.75 -> 0.62`, `2.0 -> 0.60`.
+- `VOL_LOOKBACK` (`21*`): `10 -> 0.62`, **`21* -> 0.63`**, `42 -> 0.58`, `63 -> 0.58`.
+- `REBALANCE_BAND` (`0.10*`): `0.05 -> 0.63`, **`0.10* -> 0.63`**, `0.15 -> 0.63`, `0.20 -> 0.62`.
+
+### Verdict (Agreed with `gpt-6.2-sol`)
+**Keep all current defaults frozen.** Every knob in both engines already sits on its optimal plateau; no parameter change delivers a genuine risk-adjusted improvement without either adding overfitting risk (e.g., single-horizon `(126,)`) or changing the Defensive mandate to accept deeper drawdowns (`VOL_TARGET = 0.15–0.20`).
+
