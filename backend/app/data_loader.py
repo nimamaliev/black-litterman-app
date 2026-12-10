@@ -204,6 +204,26 @@ def _refresh_data(existing):
     return combined
 
 
+def load_recording_prices(session, tickers):
+    """Require a complete provider snapshot for the requested market close.
+
+    The web app may fall back to its cache. A new live recommendation must not
+    use cached values for that close or include an in-progress later session.
+    """
+    existing = _read_cache()
+    if existing is None or _missing_tickers(existing):
+        start = START_DATE
+    else:
+        start = (min(existing.index.max(), session) - timedelta(days=7)).date().isoformat()
+    fresh = download_and_flatten(TICKERS, start)
+    close = fresh.reindex(index=[session], columns=tickers).iloc[0]
+    missing = close.index[~close.map(lambda price: pd.notna(price) and 0 < price < float("inf"))].tolist()
+    if missing:
+        raise ValueError(f"No usable closing prices for {session.date()}: {', '.join(missing)}")
+    prices = _merge_frames(existing, fresh)
+    return prices.loc[:session]
+
+
 def _download_and_save():
     """Backwards-compatible full refresh entry point."""
     _refresh_data(_read_cache())

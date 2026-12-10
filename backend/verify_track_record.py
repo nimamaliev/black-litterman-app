@@ -1,6 +1,6 @@
 """Check that the track record has only ever been appended to.
 
-    python verify_track_record.py [--ref origin/track-record] [--new PATH]
+    python verify_track_record.py [--ref origin/track-record] [--path CSV] [--new PATH]
 
 Walks every commit on REF that touched the CSV, oldest first, and fails if any
 version is not the previous version plus new rows at the end (an edited,
@@ -24,8 +24,8 @@ def git(*args):
     return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout
 
 
-def lines_at(commit):
-    return git("show", f"{commit}:{CSV}").splitlines()
+def lines_at(commit, path):
+    return git("show", f"{commit}:{path}").splitlines()
 
 
 def check_extends(old, new, label):
@@ -42,13 +42,14 @@ def check_dates(lines, label):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ref", default="origin/track-record")
+    ap.add_argument("--path", default=CSV, help="repository-relative CSV to verify")
     ap.add_argument("--new", help="file about to be committed")
     args = ap.parse_args()
 
-    commits = git("log", "--reverse", "--format=%H", args.ref, "--", CSV).split()
+    commits = git("log", "--reverse", "--format=%H", args.ref, "--", args.path).split()
     prev = []
     for c in commits:
-        cur = lines_at(c)
+        cur = lines_at(c, args.path)
         check_extends(prev, cur, f"commit {c[:7]}")
         check_dates(cur, f"commit {c[:7]}")
         prev = cur
@@ -57,7 +58,7 @@ def main():
             new = f.read().splitlines()
         check_extends(prev, new, args.new)
         check_dates(new, args.new)
-    print(f"OK: {len(commits)} commit(s), {max(len(prev) - 1, 0)} row(s) on {args.ref}, append-only.")
+    print(f"OK: {len(commits)} commit(s), {max(len(prev) - 1, 0)} row(s) in {args.path} on {args.ref}, append-only.")
 
 
 if __name__ == "__main__":

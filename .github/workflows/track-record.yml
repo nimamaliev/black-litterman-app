@@ -24,7 +24,11 @@ concurrency:
 
 jobs:
   record:
+    # Dispatching a feature branch must never publish to the live data branch.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    env:
+      TRACK_CSV: backend/track_record/recommendations-bl-4.0.csv
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,58 +43,47 @@ jobs:
       - name: Install dependencies
         run: pip install -r backend/requirements.txt
 
-      - name: Fetch existing track record
+      - name: Fetch existing track records
         run: |
           mkdir -p "$RUNNER_TEMP/tr"
-          if git fetch origin track-record; then
-            git show origin/track-record:backend/track_record/recommendations.csv \
-              > "$RUNNER_TEMP/tr/recommendations.csv" 2>/dev/null || rm -f "$RUNNER_TEMP/tr/recommendations.csv"
+          git fetch origin track-record
+          if git cat-file -e "origin/track-record:$TRACK_CSV" 2>/dev/null; then
+            git show "origin/track-record:$TRACK_CSV" > "$RUNNER_TEMP/tr/recommendations.csv"
           fi
 
-      - name: Verify the existing record is append-only
+      - name: Verify the existing records are append-only
         run: |
-          if git rev-parse --verify origin/track-record >/dev/null 2>&1; then
-            python backend/verify_track_record.py --ref origin/track-record
-          else
-            echo "No track-record branch yet; nothing to verify."
-          fi
+          python backend/verify_track_record.py --ref origin/track-record
+          python backend/verify_track_record.py --ref origin/track-record --path "$TRACK_CSV"
 
-      - name: Record today's recommendation
+      - name: Record the latest closed session
         working-directory: backend
         run: python record_recommendation.py --file "$RUNNER_TEMP/tr/recommendations.csv"
 
-      - name: Check the new file only appends, and log its hash
+      - name: Verify and publish the versioned record
         run: |
-          if git rev-parse --verify origin/track-record >/dev/null 2>&1; then
-            python backend/verify_track_record.py --ref origin/track-record --new "$RUNNER_TEMP/tr/recommendations.csv"
+          NEW="$RUNNER_TEMP/tr/recommendations.csv"
+          if [ ! -f "$NEW" ]; then
+            echo "No closed session to publish."
+            exit 0
           fi
+          python backend/verify_track_record.py --ref origin/track-record --path "$TRACK_CSV" --new "$NEW"
           {
-            echo "### Track record"
+            echo "### Live track record (bl-4.0)"
             echo ""
-            echo "Last row: \`$(tail -n 1 "$RUNNER_TEMP/tr/recommendations.csv")\`"
-            echo ""
-            echo "SHA-256 of recommendations.csv: \`$(sha256sum "$RUNNER_TEMP/tr/recommendations.csv" | cut -d' ' -f1)\`"
+            echo "Last row: $(tail -n 1 "$NEW")"
+            echo "SHA-256: $(sha256sum "$NEW" | cut -d' ' -f1)"
           } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Commit to track-record branch
-        run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898728+github-actions[bot]@users.noreply.github.com"
-          if git rev-parse --verify origin/track-record >/dev/null 2>&1; then
-            git worktree add "$RUNNER_TEMP/branch" origin/track-record
-            git -C "$RUNNER_TEMP/branch" checkout -B track-record
-          else
-            git worktree add --detach "$RUNNER_TEMP/branch"
-            git -C "$RUNNER_TEMP/branch" checkout --orphan track-record
-            git -C "$RUNNER_TEMP/branch" rm -rf --quiet .
-          fi
-          mkdir -p "$RUNNER_TEMP/branch/backend/track_record"
-          cp "$RUNNER_TEMP/tr/recommendations.csv" "$RUNNER_TEMP/branch/backend/track_record/recommendations.csv"
+          git worktree add --detach "$RUNNER_TEMP/branch" origin/track-record
           cd "$RUNNER_TEMP/branch"
-          git add backend/track_record/recommendations.csv
+          mkdir -p "$(dirname "$TRACK_CSV")"
+          cp "$NEW" "$TRACK_CSV"
+          git add -- "$TRACK_CSV"
           if git diff --cached --quiet; then
             echo "No new recommendation to commit."
           else
-            git commit -m "Track record: $(tail -n 1 backend/track_record/recommendations.csv | cut -d, -f1)"
-            git push origin track-record
+            git commit -m "Track record (bl-4.0): $(tail -n 1 "$TRACK_CSV" | cut -d, -f1)"
+            git push origin HEAD:refs/heads/track-record
           fi
