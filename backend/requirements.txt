@@ -13,3 +13,4 @@ jinja2
 scipy
 # PyArrow 26 requires NumPy 2; keep the version tested with the pins above.
 pyarrow==25.0.1
+exchange-calendars==4.8

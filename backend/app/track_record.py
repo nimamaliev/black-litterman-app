@@ -10,8 +10,10 @@ Performance is then measured going forward only: the recommendation made with
 data through day d is assumed to be traded at the close of day d and held until
 the next recommendation.
 """
+import csv
 import io
 import logging
+import math
 import os
 import urllib.request
 from datetime import datetime, timezone
@@ -23,9 +25,9 @@ from app.engine import MODEL_VERSION, COST_PER_TRADE, perf_metrics
 logger = logging.getLogger(__name__)
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TRACK_FILE = os.path.join(BASE_DIR, "track_record", "recommendations.csv")
+TRACK_FILE = os.path.join(BASE_DIR, "track_record", "recommendations-bl-4.0.csv")
 DEFAULT_URL = ("https://raw.githubusercontent.com/nimamaliev/black-litterman-app/"
-               "track-record/backend/track_record/recommendations.csv")
+               "track-record/backend/track_record/recommendations-bl-4.0.csv")
 
 
 def build_row(engine) -> dict:
@@ -53,15 +55,32 @@ def append_row(row: dict, path: str = TRACK_FILE) -> bool:
     """Append `row` unless a row for the same data date already exists.
 
     Returns True if a row was written."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    if os.path.exists(path):
-        existing = pd.read_csv(path, dtype={"data_date": str})
-        if row["data_date"] in set(existing["data_date"]):
+    path = os.fspath(path)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    fieldnames = list(row)
+    if os.path.exists(path) and os.path.getsize(path):
+        with open(path, newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            if reader.fieldnames != fieldnames:
+                raise ValueError(f"CSV schema mismatch: refusing to change {path}")
+            dates = [entry["data_date"] for entry in reader]
+        if row["data_date"] in dates:
             return False
-        out = pd.concat([existing, pd.DataFrame([row])], ignore_index=True)
+        if dates and row["data_date"] <= dates[-1]:
+            raise ValueError(f"Refusing to backfill {row['data_date']} in {path}")
+        with open(path, "rb") as f:
+            f.seek(-1, os.SEEK_END)
+            if f.read() != b"\n":
+                raise ValueError(f"Missing final newline in {path}; refusing to append")
+        write_header = False
     else:
-        out = pd.DataFrame([row])
-    out.to_csv(path, index=False)
+        write_header = True
+
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames, lineterminator="\n")
+        if write_header:
+            writer.writeheader()
+        writer.writerow(row)
     return True
 
 
@@ -127,9 +146,18 @@ def evaluate(records: pd.DataFrame, engine, initial_capital: float = 10000.0) ->
             t: float(r.get(f"w_{t}", 0.0)) if pd.notna(r.get(f"w_{t}", 0.0)) else 0.0
             for t in engine.tickers
         })
-        if abs(float(w.sum()) - 1.0) > 1e-3:
+        invested = float(r.get("invested", 1.0))
+        all_cash = invested == 0.0 and (w == 0.0).all() and all(f"w_{t}" in r for t in engine.tickers)
+        unit_weights = abs(float(w.sum()) - 1.0) <= 1e-3
+        if not (math.isfinite(invested) and 0 <= invested <= 1 and (w >= 0).all()
+                and (unit_weights or all_cash)):
             incompatible_rows.append(str(d.date()))
-        rec_rows.append((d, w, float(r.get("invested", 1.0))))
+            continue
+        rec_rows.append((d, w, invested))
+
+    if not rec_rows:
+        return {"records": [], "incompatible_rows": incompatible_rows,
+                "message": "No compatible live recommendations: weights do not sum to 1.0 under the current ticker universe."}
 
     asset_rets = px.pct_change()
     rf = engine.rf_daily
@@ -171,7 +199,7 @@ def evaluate(records: pd.DataFrame, engine, initial_capital: float = 10000.0) ->
     notes = []
     if incompatible_rows:
         notes.append(f"{len(incompatible_rows)} recorded row(s) have weights that do not sum to 1.0 "
-                     f"under the current ticker universe (e.g. schema change).")
+                     f"under the current ticker universe and are excluded from performance.")
     if gaps:
         notes.append(f"{payload['missing_trading_days']} trading day(s) have no recorded recommendation "
                      f"({len(gaps)} gap(s)); the last recorded position is assumed held through each gap.")

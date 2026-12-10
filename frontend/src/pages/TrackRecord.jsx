@@ -26,9 +26,10 @@ export default function TrackRecord() {
       <header>
         <h1 className="text-3xl font-extrabold text-white">Live <span className="text-blue-500">Track Record</span></h1>
         <p className="text-slate-400 mt-2 max-w-3xl">
-          Every weekday after the US close, the model&apos;s recommendation is written to an append-only log in the
-          public GitHub repository (the <code className="text-slate-300">track-record</code> branch), so every entry is
-          timestamped by git and can&apos;t be quietly revised. Performance here is measured only going forward from each entry.
+          The v4.0 model has its own append-only log on GitHub. Performance is measured going forward from each entry.
+          The earlier sector-model recommendations are preserved in a separate{' '}
+          <a className="text-blue-400 underline" href="https://github.com/nimamaliev/black-litterman-app/blob/track-record/backend/track_record/recommendations.csv">archive</a>
+          {' '}and are not included in this chart.
         </p>
       </header>
 

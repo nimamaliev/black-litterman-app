@@ -86,3 +86,5 @@ def test_evaluate_flags_incompatible_non_unit_weight_rows(engine):
     res = track_record.evaluate(pd.DataFrame([row]), engine)
     assert res["incompatible_rows"] == [str(d0.date())]
     assert "do not sum to 1.0" in res["message"]
+    assert res["records"] == []
+    assert "portfolio" not in res

@@ -115,9 +115,11 @@ risky ETF turnover (10 bps stress test also reported in `RESEARCH_LOG.md`).
 ## Live track record
 
 `.github/workflows/track-record.yml` runs every weekday after the US close and appends
-`BLEngine.live_state()` to `backend/track_record/recommendations.csv` on the
-`track-record` branch. `track_record.py` reports any recording gaps, model-version
-transitions (`bl-2.0 -> bl-2.1 -> bl-4.0`), and schema-incompatible rows.
+`BLEngine.live_state()` to `backend/track_record/recommendations-bl-4.0.csv` on the
+`track-record` branch. It requires fresh prices for all nine ETFs from the most
+recent US market close and never fills in a missed session retroactively.
+The [original sector-model record](https://github.com/nimamaliev/black-litterman-app/blob/track-record/backend/track_record/recommendations.csv)
+is preserved unchanged and is not included in the v4.0 performance chart.
 
 ## Tech stack
 
