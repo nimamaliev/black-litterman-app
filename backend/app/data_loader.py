@@ -60,7 +60,7 @@ def ensure_data_freshness():
     _refresh_data(existing)
 
 
-def download_and_flatten(tickers, start_date):
+def download_and_flatten(tickers, start_date, *, log_snapshot=False):
     """Download prices from Yahoo Finance and flatten them into a single-level
     price DataFrame (Adj Close preferred, then Close) with a tz-naive
     DatetimeIndex. Shared by the cache writer below and engine.download_prices()
@@ -76,6 +76,16 @@ def download_and_flatten(tickers, start_date):
 
     # Serial downloads avoid concurrent access to yfinance's SQLite cache.
     data = yf.download(tickers, start=start_date, auto_adjust=False, progress=False, threads=False)
+
+    if data is None:
+        if log_snapshot:
+            logger.info("Yahoo Finance snapshot: yfinance=%s start=%s response=None", yf.__version__, start_date)
+        return pd.DataFrame()
+    if log_snapshot:
+        logger.info(
+            "Yahoo Finance snapshot: yfinance=%s start=%s rows=%d columns=%d first=%s last=%s index_tz=%s",
+            yf.__version__, start_date, *data.shape, data.index.min(), data.index.max(), getattr(data.index, "tz", None),
+        )
 
     if isinstance(data.columns, pd.MultiIndex):
         if 'Adj Close' in data.columns.get_level_values(0):
@@ -95,9 +105,7 @@ def download_and_flatten(tickers, start_date):
             px = data
 
     # Explicitly remove timezones
-    if px.index.tz is not None:
-        px.index = px.index.tz_localize(None)
-    px.index = pd.to_datetime(px.index)
+    px.index = pd.to_datetime(px.index).tz_localize(None)
     px = px.dropna(axis=1, how='all')
     if hasattr(px, "columns"):
         px.columns.name = None
@@ -215,11 +223,18 @@ def load_recording_prices(session, tickers):
         start = START_DATE
     else:
         start = (min(existing.index.max(), session) - timedelta(days=7)).date().isoformat()
-    fresh = download_and_flatten(TICKERS, start)
-    close = fresh.reindex(index=[session], columns=tickers).iloc[0]
-    missing = close.index[~close.map(lambda price: pd.notna(price) and 0 < price < float("inf"))].tolist()
+    fresh = download_and_flatten(TICKERS, start, log_snapshot=True)
+    exact = fresh.loc[fresh.index == session]
+    close = pd.to_numeric(fresh.reindex(index=[session], columns=tickers).iloc[0], errors="coerce")
+    missing = close.index[~(close.gt(0) & close.lt(float("inf")))].tolist()
     if missing:
-        raise ValueError(f"No usable closing prices for {session.date()}: {', '.join(missing)}")
+        if len(fresh.index) == 0:
+            reason = "empty download"
+        elif len(exact.index) == 0:
+            reason = f"no exact-session row; downloaded dates {fresh.index.min()} to {fresh.index.max()}"
+        else:
+            reason = f"exact-session row has {len(tickers) - len(missing)}/{len(tickers)} usable closes"
+        raise ValueError(f"No usable closing prices for {session.date()}: {', '.join(missing)} ({reason})")
     prices = _merge_frames(existing, fresh)
     return prices.loc[:session]
 
